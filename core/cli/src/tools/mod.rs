@@ -291,6 +291,10 @@ pub struct Outcome {
     pub call_site: Option<(String, u32)>,
     /// Files of the affected code (`impact`), for relating them to knowledge.
     pub files: Vec<String>,
+    /// The tool found more than `items`.
+    pub at_least: bool,
+    /// Files a text search covered, when the tool says so.
+    pub searched: Option<usize>,
 }
 
 impl Outcome {
@@ -302,6 +306,8 @@ impl Outcome {
             notes: Vec::new(),
             call_site: None,
             files: Vec::new(),
+            at_least: false,
+            searched: None,
         }
     }
 }

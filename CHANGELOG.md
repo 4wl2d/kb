@@ -10,6 +10,28 @@ schema, skill protocol) are independent integers in `core/release.toml`.
 First complete version of the upstream repository. No release has been published yet;
 the release workflow builds archives when an owner pushes a `v0.1.0` tag.
 
+### Faster and more complete answers (unreleased)
+
+- Work tree facts (root, Git directories, HEAD) are read from the repository's own files;
+  Git is started only for layouts kb does not read itself, and for remotes and the
+  superproject only when a command needs them. `kb read` starts no process in the common
+  case.
+- `kb find` no longer asks ripgrep for sorted output (kb sorts), asks for its version while
+  the search runs, and takes the number of files of a miss from the same run. The scan
+  behind a declaration-shaped or symbol miss reads the checkout once for the name instead of
+  a second time for a declaration pattern.
+- `kb find` counts what it leaves out: files with more than 20 matches are searched in full
+  when the answer has room, and otherwise the total is marked as a lower bound (`35+`,
+  `total_is_minimum` in JSON) instead of being reported as complete.
+- `kb find` takes PATH arguments, `-i`, `-g`, `--context N`, directories as globs, and `./` or
+  absolute paths of the checkout. A bare identifier lists its declarations first in every
+  language and data files last, a long line shows the part that matched, and an invalid
+  regular expression is `INVALID_INPUT` with the reason instead of `TOOL_UNAVAILABLE`.
+- `kb read` gives one range the 240 lines of a call instead of 80, takes `--lines N`, reads
+  locations as they are printed (`path:12-40`, `path:12:5`), absolute paths in the checkout
+  and names in another letter case, and answers a path that names no file with the nearest
+  ones.
+
 ### kb command (unreleased)
 
 One installed `kb` command replaces the per-checkout launcher `./kbw`

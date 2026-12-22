@@ -7,10 +7,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use serde_json::json;
+
 use super::{CodeQuery, Outcome, Probe, Roots, ToolSpec, run_tool, tool_env};
 use crate::answer::{Item, Source};
-use crate::error::{KbError, Result};
-use crate::model::tools::Capability;
+use crate::error::{ErrorCode, KbError, Result};
+use crate::model::tools::{AdapterKind, Capability};
 use crate::process::{Captured, Limits, capture};
 
 /// One repository text search.
@@ -20,21 +22,47 @@ pub struct FindQuery {
     pub regex: bool,
     /// Path globs to restrict the search (`!glob` excludes).
     pub globs: Vec<String>,
+    /// Ignore letter case also for a text that holds an upper-case letter.
+    pub ignore_case: bool,
+    /// Matches the answer has room for: while fewer are found, a file with more matches
+    /// than a broad search reads of it is searched again.
+    pub wanted: usize,
 }
 
 impl FindQuery {
-    pub(crate) fn prioritize_code_matches<'a>(
-        &self,
-        mut paths: impl Iterator<Item = &'a str>,
-    ) -> bool {
+    /// Is the text a bare identifier? Its matches are ranked by what they say of the name.
+    /// The words that open an import line are not: they ask for those lines.
+    pub(crate) fn names_a_symbol(&self) -> bool {
         let mut chars = self.text.chars();
         !self.regex
-            && !matches!(self.text.as_str(), "import" | "package")
+            && !matches!(
+                self.text.as_str(),
+                "import" | "package" | "use" | "using" | "from"
+            )
             && chars
                 .next()
                 .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
             && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-            && paths.any(is_jvm_source)
+    }
+
+    fn any_case(&self) -> bool {
+        self.ignore_case || !self.text.chars().any(char::is_uppercase)
+    }
+
+    /// Where the text matches in a line, for showing that part of a long line. A regular
+    /// expression is located without regard to case: which letters of it are literal is
+    /// the search tool's decision.
+    fn locator(&self) -> impl Fn(&str) -> Option<(usize, usize)> {
+        let pattern = if self.regex {
+            self.text.clone()
+        } else {
+            regex::escape(&self.text)
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(self.regex || self.any_case())
+            .build()
+            .ok();
+        move |line| re.as_ref()?.find(line).map(|m| (m.start(), m.end()))
     }
 }
 
@@ -46,10 +74,18 @@ pub struct Hit {
     pub text: String,
 }
 
-const MAX_PER_FILE: &str = "20";
-/// Lines per file read by the scan behind a final miss: enough that a declaration below
-/// many uses of its name in one file is still examined.
-const SCAN_PER_FILE: &str = "200";
+/// Matching lines per file of a broad search: a file full of matches must not crowd out
+/// the others.
+const MATCHES_PER_FILE: usize = 20;
+/// Matching lines per file when only the files with more than [`MATCHES_PER_FILE`] are
+/// searched, because the answer has room for their other matches.
+const MATCHES_IN_FULL: usize = 1000;
+/// Lines per file read by the whole-word scan of a name: enough that nearly every
+/// declaration below many uses of its name in one file is examined.
+const SCAN_PER_FILE: usize = 200;
+/// Bytes ripgrep prints of a matched line: enough to find the match in a long line of
+/// prose or data, while a minified file stays small.
+const MAX_LINE_BYTES: &str = "4000";
 /// Characters an item keeps of a matched line: one line of a minified file must not make
 /// an answer megabytes large, in JSON either. Decisions are made on the whole line.
 const MAX_HIT_TEXT: usize = 500;
@@ -57,6 +93,29 @@ const MAX_HIT_TEXT: usize = 500;
 /// The text of a matched line as an item carries it.
 pub fn hit_detail(text: &str) -> String {
     crate::answer::clip(text, MAX_HIT_TEXT)
+}
+
+/// Keep the first `max` hits of every file and return the files that had more. The hits
+/// are sorted by path.
+fn cut_files(hits: &mut Vec<Hit>, max: usize) -> Vec<String> {
+    let cut: Vec<String> = hits
+        .chunk_by(|a, b| a.path == b.path)
+        .filter(|rows| rows.len() > max)
+        .map(|rows| rows[0].path.clone())
+        .collect();
+    if !cut.is_empty() {
+        let mut kept = 0;
+        let mut file = String::new();
+        hits.retain(|hit| {
+            if hit.path != file {
+                file.clone_from(&hit.path);
+                kept = 0;
+            }
+            kept += 1;
+            kept <= max
+        });
+    }
+    cut
 }
 
 /// Parse NUL-delimited output: git grep `path\0line\0text`, ripgrep `path\0line:text`.
@@ -147,16 +206,31 @@ pub fn is_import(line: &str) -> bool {
     }
 }
 
-fn is_jvm_source(path: &str) -> bool {
+/// Files that hold data rather than code or prose.
+fn is_data(path: &str) -> bool {
     matches!(
         Path::new(path).extension().and_then(|ext| ext.to_str()),
-        Some("kt" | "kts" | "java")
+        Some("json" | "jsonl" | "ndjson" | "lock" | "svg" | "csv" | "tsv" | "map" | "log" | "snap")
     )
 }
 
+/// Does the line tell about code rather than write it: a line of prose, or a comment?
+/// Such a line may read like a declaration (`the class Store`).
+fn is_prose(path: &str, line: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("md" | "markdown" | "mdx" | "txt" | "rst" | "adoc")
+    ) || ["//", "/*", "* ", "# ", "-- ", "<!--"]
+        .iter()
+        .any(|comment| line.starts_with(comment))
+}
+
+/// Order the hits for an answer that may show only the first of them: one per file in
+/// each round. For a bare identifier the lines that declare it come first, then its uses,
+/// then imports and packages, then data files.
 fn rank_hits<'a>(hits: &'a [Hit], q: &FindQuery) -> Vec<&'a Hit> {
     let files = rank_files(hits, q);
-    if !q.prioritize_code_matches(files.iter().map(|rows| rows[0].path.as_str())) {
+    if !q.names_a_symbol() {
         return files
             .iter()
             .map(|rows| &rows[0])
@@ -164,18 +238,23 @@ fn rank_hits<'a>(hits: &'a [Hit], q: &FindQuery) -> Vec<&'a Hit> {
             .collect();
     }
 
+    let declares = declaration_matcher(&q.text);
     let mut ranked = Vec::with_capacity(hits.len());
     for rows in files {
-        let mut per_tier = [0; 2];
-        let is_jvm = is_jvm_source(&rows[0].path);
+        let mut per_tier = [0; 4];
+        let data = is_data(&rows[0].path);
         for hit in rows {
-            let tier = usize::from(
-                is_jvm
-                    && matches!(
-                        hit.text.split_whitespace().next(),
-                        Some("import" | "package")
-                    ),
-            );
+            let tier = if data {
+                3
+            } else if is_import(&hit.text) {
+                2
+            } else if !is_prose(&hit.path, &hit.text)
+                && (declares(&hit.text) || may_declare(&hit.path, &hit.text, &q.text))
+            {
+                0
+            } else {
+                1
+            };
             ranked.push((tier, per_tier[tier], hit));
             per_tier[tier] += 1;
         }
@@ -190,38 +269,52 @@ fn git_glob(glob: &str) -> String {
     let (magic, path) = glob
         .strip_prefix('!')
         .map_or(("glob", glob), |path| ("exclude,glob", path));
+    // A leading `/` ties a name to the code root, where Git's patterns start anyway.
     let prefix = if path.contains('/') { "" } else { "**/" };
-    format!(":({magic}){prefix}{path}")
+    format!(":({magic}){prefix}{}", path.trim_start_matches('/'))
 }
 
-/// Search the code root's text.
-pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Result<Outcome> {
-    let (adapter, out) = match tool.adapter {
-        crate::model::tools::AdapterKind::Ripgrep => {
-            let program = Path::new(probe.program.as_deref().unwrap_or("rg"));
-            let mut args: Vec<String> = [
-                "--null",
-                "--line-number",
-                "--no-heading",
-                "--with-filename",
-                "--color",
-                "never",
-                "--smart-case",
-                "--hidden",
-                "--sort",
-                "path",
-                "--max-columns",
-                "300",
-                "--max-columns-preview",
-                "--max-count",
-                MAX_PER_FILE,
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if !q.regex {
-                args.push("--fixed-strings".into());
-            }
+/// One run of the tool: at most `max` matching lines per file, in the files the globs
+/// select or in `only` these files.
+fn matches(
+    tool: &ToolSpec,
+    probe: &Probe,
+    roots: &Roots,
+    q: &FindQuery,
+    max: usize,
+    only: &[String],
+) -> Result<Captured> {
+    let max = max.to_string();
+    if tool.adapter == AdapterKind::Ripgrep {
+        let program = Path::new(probe.program.as_deref().unwrap_or("rg"));
+        let mut args: Vec<String> = [
+            "--null",
+            "--line-number",
+            "--no-heading",
+            "--with-filename",
+            "--color",
+            "never",
+            if q.ignore_case {
+                "--ignore-case"
+            } else {
+                "--smart-case"
+            },
+            "--hidden",
+            // The number of files searched, for a miss.
+            "--stats",
+            "--max-columns",
+            MAX_LINE_BYTES,
+            "--max-columns-preview",
+            "--max-count",
+            &max,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if !q.regex {
+            args.push("--fixed-strings".into());
+        }
+        if only.is_empty() {
             if let Some(mount) = &roots.kb_mount {
                 args.extend(["--glob".into(), format!("!{mount}/**")]);
             }
@@ -231,54 +324,143 @@ pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Res
             // Hidden files are searched like any other, Git's own directory never: the
             // exclusion comes last so that no glob of the request overrides it.
             args.extend(["--glob".into(), "!.git".into()]);
-            args.extend(["-e".into(), q.text.clone(), "--".into(), ".".into()]);
-            ("ripgrep", run_tool(program, &args, roots, tool.timeout())?)
         }
-        _ => {
-            let mut args: Vec<String> = [
-                "grep",
-                "-z",
-                "-n",
-                "-I",
-                "--untracked",
-                "--max-count",
-                MAX_PER_FILE,
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if !q.text.chars().any(char::is_uppercase) {
-                args.push("-i".into());
-            }
-            args.push(if q.regex { "-E" } else { "-F" }.into());
-            args.extend(["-e".into(), q.text.clone(), "--".into()]);
-            args.extend(q.globs.iter().map(|g| git_glob(g)));
-            ("git-grep", git(roots, &args, tool.timeout())?)
+        args.extend(["-e".into(), q.text.clone(), "--".into()]);
+        if only.is_empty() {
+            args.push(".".into());
         }
+        args.extend(only.iter().map(|path| format!("./{path}")));
+        return run_tool(program, &args, roots, tool.timeout());
+    }
+    let mut args: Vec<String> = ["grep", "-z", "-n", "-I", "--untracked", "--max-count", &max]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if q.any_case() {
+        args.push("-i".into());
+    }
+    args.push(if q.regex { "-E" } else { "-F" }.into());
+    args.extend(["-e".into(), q.text.clone(), "--".into()]);
+    if only.is_empty() {
+        args.extend(q.globs.iter().map(|g| git_glob(g)));
+    }
+    args.extend(only.iter().map(|path| format!(":(literal){path}")));
+    git(roots, &args, tool.timeout())
+}
+
+/// Kind in the details of the error for a pattern the search tool cannot read.
+const INVALID_REGEX: &str = "regex";
+
+/// Does the error say that the request's regular expression is invalid? Another tool
+/// would refuse it too, or read it differently.
+pub fn is_invalid_regex(e: &KbError) -> bool {
+    e.details["kind"] == INVALID_REGEX
+}
+
+/// The error of a run that found nothing and failed.
+fn failed(adapter: &str, q: &FindQuery, out: &Captured) -> KbError {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // ripgrep: `regex parse error:` and the reason in a line `error: ...`; git grep:
+    // `fatal: -e option, '<pattern>': <reason>`.
+    let reason = q.regex.then(|| {
+        if stderr.contains("regex parse error") {
+            stderr.lines().find_map(|line| line.strip_prefix("error: "))
+        } else {
+            stderr
+                .trim()
+                .strip_prefix("fatal: -e option, ")
+                .and_then(|rest| rest.rsplit_once("': "))
+                .map(|(_, reason)| reason)
+        }
+    });
+    match reason.flatten() {
+        Some(reason) => KbError::invalid_input(format!(
+            "{:?} is not a valid regular expression: {reason}",
+            q.text
+        ))
+        .with_details(json!({ "kind": INVALID_REGEX }))
+        .with_hint("without --regex the text is searched as written"),
+        None => KbError::new(
+            ErrorCode::ToolUnavailable,
+            format!(
+                "{adapter} exited {}: {}",
+                out.exit_code,
+                crate::git::redact(stderr.trim())
+            ),
+        ),
+    }
+}
+
+/// The number of files ripgrep searched, from its closing statistics.
+fn files_searched(stdout: &[u8]) -> Option<usize> {
+    let tail = &stdout[stdout.len().saturating_sub(1024)..];
+    String::from_utf8_lossy(tail)
+        .lines()
+        .rev()
+        .filter(|line| !line.contains('\0'))
+        .find_map(|line| line.strip_suffix(" files searched")?.parse().ok())
+}
+
+/// Search the code root's text.
+pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Result<Outcome> {
+    let adapter = if tool.adapter == AdapterKind::Ripgrep {
+        "ripgrep"
+    } else {
+        "git-grep"
     };
-    // Both tools exit 1 for "no match"; 2 and above are errors.
-    if out.exit_code > 1 {
-        return Err(KbError::invalid_input(format!(
-            "{adapter} exited {}: {}",
-            out.exit_code,
-            crate::git::redact(String::from_utf8_lossy(&out.stderr).trim())
-        )));
+    // One more match than is kept of a file tells that the file has more.
+    let out = matches(tool, probe, roots, q, MATCHES_PER_FILE + 1, &[])?;
+    let mut hits = parse_hits(&out.stdout);
+    // Both tools exit 1 for "no match"; 2 and above are errors. ripgrep also exits 2 when
+    // it could not read some of the files, with the matches of all others.
+    if out.exit_code > 1 && hits.is_empty() {
+        return Err(failed(adapter, q, &out));
     }
     let mut outcome = Outcome::new(source(tool, probe, adapter, "working tree"));
-    let hits = parse_hits(&out.stdout);
+    if out.exit_code > 1 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        outcome.notes.push(format!(
+            "{adapter} could not read {} path(s), such as {}",
+            stderr.lines().count(),
+            crate::git::redact(stderr.lines().next().unwrap_or_default())
+        ));
+    }
+    outcome.searched = files_searched(&out.stdout);
+    let mut cut = cut_files(&mut hits, MATCHES_PER_FILE);
+    let mut per_file = MATCHES_PER_FILE;
+    if !cut.is_empty()
+        && hits.len() < q.wanted
+        && let Ok(full) = matches(tool, probe, roots, q, MATCHES_IN_FULL + 1, &cut)
+    {
+        let mut full = parse_hits(&full.stdout);
+        let still_cut = cut_files(&mut full, MATCHES_IN_FULL);
+        hits.retain(|hit| cut.binary_search(&hit.path).is_err());
+        hits.append(&mut full);
+        hits.sort();
+        cut = still_cut;
+        per_file = MATCHES_IN_FULL;
+    }
     outcome.found = !hits.is_empty();
-    let file_count = hits.chunk_by(|a, b| a.path == b.path).count();
-    if file_count > 1 {
+    outcome.at_least = !cut.is_empty();
+    let files = hits.chunk_by(|a, b| a.path == b.path).count();
+    if !cut.is_empty() {
+        outcome.notes.push(format!(
+            "at least {} match(es) in {files} file(s): {per_file} were counted in each of {} file(s) that hold more",
+            hits.len(),
+            cut.len()
+        ));
+    } else if files > 1 {
         outcome
             .notes
-            .push(format!("{} match(es) in {file_count} files", hits.len()));
+            .push(format!("{} match(es) in {files} files", hits.len()));
     }
+    let locate = q.locator();
     outcome.items = rank_hits(&hits, q)
         .into_iter()
         .map(|h| {
             Item::new("match", &tool.id)
                 .at(h.path.clone(), Some(h.line))
-                .detail(hit_detail(&h.text))
+                .matched(&h.text, locate(&h.text), MAX_HIT_TEXT)
         })
         .collect();
     Ok(outcome)
@@ -341,7 +523,6 @@ pub fn searched_files(
     roots: &Roots,
     globs: &[String],
 ) -> Option<usize> {
-    use crate::model::tools::AdapterKind;
     match tool.adapter {
         AdapterKind::Ripgrep => {
             let program = Path::new(probe.program.as_deref().unwrap_or("rg"));
@@ -407,76 +588,80 @@ pub fn occurrences(roots: &Roots, name: &str, timeout: u64) -> Result<Occurrence
     if name.is_empty() || name.chars().any(char::is_whitespace) {
         return Err(KbError::invalid_input("a symbol name has no whitespace"));
     }
-    let args: Vec<String> = [
-        "grep",
-        "-z",
-        "-n",
-        "-I",
-        "--untracked",
-        "--max-count",
-        SCAN_PER_FILE,
-        "-w",
-        "-F",
-        "-e",
-        name,
-        "--",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let out = git(roots, &args, timeout)?;
-    if out.exit_code > 1 {
-        return Err(KbError::invalid_input(format!(
-            "git grep exited {}",
-            out.exit_code
-        )));
-    }
-    let hits = parse_hits(&out.stdout);
-    let declares = declaration_matcher(name);
-    let declarations = if name == leaf(name) {
-        let pattern = definition_pattern(name);
-        let args: Vec<String> = [
-            "grep",
-            "-z",
-            "-n",
-            "-I",
-            "--untracked",
-            "--max-count",
-            SCAN_PER_FILE,
-            "-E",
-            "-e",
-            &pattern,
-            "--",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let list: Vec<String> = LIST_FILES.iter().map(|s| s.to_string()).collect();
+    let (scan, listed) = std::thread::scope(|scope| {
+        let listed = scope.spawn(|| git(roots, &list, timeout));
+        (scan(roots, name, timeout), listed.join())
+    });
+    let scan = scan?;
+    let searched = listed
+        .map_err(|_| KbError::internal("listing the files failed"))?
+        .map(|out| count_files(out, 0))?
+        .ok_or_else(|| KbError::invalid_input("git ls-files failed"))?;
+    Ok(Occurrences {
+        hits: scan.hits,
+        declarations: scan.declarations,
+        searched,
+    })
+}
+
+/// Whole-word uses of a name in the tracked and untracked files, and which of them
+/// declare it.
+struct Scan {
+    /// At most [`SCAN_PER_FILE`] per file.
+    hits: Vec<Hit>,
+    declarations: Vec<Hit>,
+    /// Files that hold more.
+    cut: Vec<String>,
+}
+
+fn scan(roots: &Roots, name: &str, timeout: u64) -> Result<Scan> {
+    let max = (SCAN_PER_FILE + 1).to_string();
+    let run = |pattern: &[&str], only: &[String]| -> Result<Vec<Hit>> {
+        let args: Vec<String> = ["grep", "-z", "-n", "-I", "--untracked", "--max-count", &max]
+            .iter()
+            .chain(pattern)
+            .map(|s| s.to_string())
+            .chain(["--".to_string()])
+            .chain(only.iter().map(|path| format!(":(literal){path}")))
+            .collect();
         let out = git(roots, &args, timeout)?;
         if out.exit_code > 1 {
             return Err(KbError::invalid_input(format!(
-                "git grep exited {}",
-                out.exit_code
+                "git grep exited {}: {}",
+                out.exit_code,
+                crate::git::redact(String::from_utf8_lossy(&out.stderr).trim())
             )));
         }
-        parse_hits(&out.stdout)
-            .into_iter()
-            .filter(|hit| declares(&hit.text))
-            .collect()
-    } else {
-        // A dotted name is searched as written: its declaration is not a line that
-        // writes `Type.member`, so only the hits themselves are examined.
-        hits.iter()
-            .filter(|hit| declares(&hit.text))
-            .cloned()
-            .collect()
+        Ok(parse_hits(&out.stdout))
     };
-    let list: Vec<String> = LIST_FILES.iter().map(|s| s.to_string()).collect();
-    let searched = count_files(git(roots, &list, timeout)?, 0)
-        .ok_or_else(|| KbError::invalid_input("git ls-files failed"))?;
-    Ok(Occurrences {
+    let mut hits = run(&["-w", "-F", "-e", name], &[])?;
+    let cut = cut_files(&mut hits, SCAN_PER_FILE);
+    // A line that declares a name writes it as a whole word, so the uses hold every
+    // declaration, except below the last line read of a file. A dotted name is searched as
+    // written; no declaration writes `Type.member` in another way.
+    let declares = declaration_matcher(name);
+    let mut declarations: Vec<Hit> = hits
+        .iter()
+        .filter(|hit| declares(&hit.text))
+        .cloned()
+        .collect();
+    if !cut.is_empty() && name == leaf(name) {
+        let pattern = definition_pattern(name);
+        // Naming more files than this costs more than reading the others.
+        let only: &[String] = if cut.len() <= 100 { &cut } else { &[] };
+        declarations.extend(
+            run(&["-E", "-e", &pattern], only)?
+                .into_iter()
+                .filter(|hit| declares(&hit.text)),
+        );
+        declarations.sort();
+        declarations.dedup();
+    }
+    Ok(Scan {
         hits,
         declarations,
-        searched,
+        cut,
     })
 }
 
@@ -739,43 +924,18 @@ pub fn lexical(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &CodeQuery) -> 
         return Err(KbError::invalid_input("a symbol name has no whitespace"));
     }
     let mut outcome = Outcome::new(source(tool, probe, "git-grep", "working tree, lexical"));
-    let run = |args: Vec<String>| -> Result<Vec<Hit>> {
-        let out = git(roots, &args, tool.timeout())?;
-        if out.exit_code > 1 {
-            return Err(KbError::invalid_input(format!(
-                "git grep exited {}: {}",
-                out.exit_code,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let mut hits = parse_hits(&out.stdout);
-        if let Some(f) = &q.file {
-            hits.retain(|h| h.path.contains(f.as_str()));
-        }
-        Ok(hits)
-    };
-    let base = |pattern: Vec<&str>| -> Vec<String> {
-        let mut v: Vec<String> = [
-            "grep",
-            "-z",
-            "-n",
-            "-I",
-            "--untracked",
-            "--max-count",
-            MAX_PER_FILE,
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        v.extend(pattern.into_iter().map(str::to_string));
-        v
-    };
-    let pattern = definition_pattern(&name);
-    let declares = declaration_matcher(&name);
-    let defs: Vec<Hit> = run(base(vec!["-E", "-e", &pattern, "--"]))?
-        .into_iter()
-        .filter(|hit| declares(&hit.text))
-        .collect();
+    let mut found = scan(roots, &name, tool.timeout())?;
+    if let Some(f) = &q.file {
+        let selected = |path: &String| path.contains(f.as_str());
+        found.hits.retain(|h| selected(&h.path));
+        found.declarations.retain(|h| selected(&h.path));
+        found.cut.retain(selected);
+    }
+    let Scan {
+        hits: uses,
+        declarations: defs,
+        cut,
+    } = found;
     let def_at: BTreeSet<(String, u32)> = defs.iter().map(|h| (h.path.clone(), h.line)).collect();
     match q.capability {
         Capability::Sym => {
@@ -792,7 +952,7 @@ pub fn lexical(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &CodeQuery) -> 
                 .collect();
         }
         Capability::Callers | Capability::Impact => {
-            let uses = run(base(vec!["-w", "-F", "-e", &name, "--"]))?;
+            outcome.at_least = !cut.is_empty();
             let uses: Vec<Hit> = uses
                 .into_iter()
                 .filter(|h| !def_at.contains(&(h.path.clone(), h.line)))
@@ -876,6 +1036,8 @@ mod tests {
             text: "Row".into(),
             regex: false,
             globs: Vec::new(),
+            ignore_case: false,
+            wanted: 30,
         };
         let files = rank_files(&hits, &q);
         let names: Vec<_> = files.iter().map(|rows| rows[0].path.as_str()).collect();
@@ -892,6 +1054,70 @@ mod tests {
         assert_eq!(files[0][1].line, 3);
         let q = FindQuery { regex: true, ..q };
         assert_eq!(rank_files(&hits, &q)[0][0].path, "a/DriverRow.kt");
+    }
+
+    #[test]
+    fn a_name_is_ranked_by_what_a_line_says_of_it() {
+        let hits = parse_hits(
+            b"a/data.json\x001:\"Store\": 1\na/use.rs\x001:use lib::Store;\na/use.rs\x002:Store::open()\nb/store.rs\x007:Store::close()\nb/store.rs\x009:pub struct Store {\nc/other.rs\x003:trait Store {}\nd/doc.md\x001:The class Store\nd/mod.rs\x001:// the struct Store\n",
+        );
+        let mut q = FindQuery {
+            text: "Store".into(),
+            regex: false,
+            globs: Vec::new(),
+            ignore_case: false,
+            wanted: 30,
+        };
+        let order = |q: &FindQuery| -> Vec<(String, u32)> {
+            rank_hits(&hits, q)
+                .iter()
+                .map(|hit| (hit.path.clone(), hit.line))
+                .collect()
+        };
+        let at = |path: &str, line| (path.to_string(), line);
+        assert_eq!(
+            order(&q),
+            [
+                at("b/store.rs", 9),
+                at("c/other.rs", 3),
+                at("b/store.rs", 7),
+                at("a/use.rs", 2),
+                at("d/doc.md", 1),
+                at("d/mod.rs", 1),
+                at("a/use.rs", 1),
+                at("a/data.json", 1),
+            ]
+        );
+        // A regular expression keeps the order of the files.
+        q.regex = true;
+        assert_eq!(order(&q)[0], at("a/data.json", 1));
+    }
+
+    #[test]
+    fn files_with_more_hits_than_are_kept_are_named() {
+        let hit = |path: &str, line| Hit {
+            path: path.into(),
+            line,
+            text: String::new(),
+        };
+        let mut hits = vec![
+            hit("a", 1),
+            hit("a", 2),
+            hit("b", 1),
+            hit("b", 2),
+            hit("b", 3),
+        ];
+        assert_eq!(cut_files(&mut hits, 2), ["b"]);
+        assert_eq!(hits.len(), 4);
+        assert!(cut_files(&mut hits, 2).is_empty());
+    }
+
+    #[test]
+    fn the_statistics_of_ripgrep_tell_the_files_searched() {
+        let out = b"./a.rs\x003:12 files searched\n\n1 matches\n1 matched lines\n1 files contained matches\n42 files searched\n10 bytes printed\n";
+        assert_eq!(files_searched(out), Some(42));
+        assert_eq!(parse_hits(out).len(), 1);
+        assert_eq!(files_searched(b"./a.rs\x003:12 files searched\n"), None);
     }
 
     #[test]

@@ -1494,6 +1494,147 @@ fn a_glob_that_names_a_directory_is_searched_below_it() {
 }
 
 #[test]
+fn find_takes_paths_and_directories_as_they_are_written() {
+    let w = World::new(TOOLS);
+    write(&w.host.join("README.md"), "beacon\n");
+    write(&w.host.join("docs/README.md"), "beacon\n");
+    write(&w.host.join("docs/guide/a.md"), "beacon\n");
+    write(&w.host.join("docs/guide/a.kt"), "beacon\n");
+    let paths = |args: &[&str]| -> Vec<String> {
+        let o = w.kb(&[&["--json", "find", "beacon"], args].concat());
+        assert!([0, 16].contains(&code(&o)), "{args:?}: {}", stderr(&o));
+        items(&json(&o))
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let guide = ["docs/guide/a.kt", "docs/guide/a.md"];
+    let absolute = w.host.join("docs/guide");
+    for args in [
+        &["docs/guide"][..],
+        &["./docs/guide/"],
+        &["--glob", "docs/guide"],
+        &["--glob", "./docs/guide/"],
+        &["-g", "docs/guide/**"],
+        &["--glob", "guide"],
+        &[absolute.to_str().unwrap()],
+    ] {
+        assert_eq!(paths(args), guide, "{args:?}");
+    }
+    // A path that is a file means that file, not every file of its name.
+    assert_eq!(paths(&["README.md"]), ["README.md"]);
+    assert_eq!(paths(&["README.md", "docs/guide"]).len(), 3);
+    assert_eq!(paths(&["."]).len(), 4);
+    assert_eq!(paths(&["docs", "--glob", "*.kt"]), ["docs/guide/a.kt"]);
+    assert_eq!(paths(&["--glob", "!docs"]), ["README.md"]);
+    // A path that is the end of a longer one.
+    let v = json(&w.kb(&["--json", "find", "beacon", "guide/a.kt"]));
+    assert_eq!(items(&v)[0]["path"], "docs/guide/a.kt");
+    assert_eq!(
+        v["result"]["notes"][0],
+        "the glob(s) select no file as written; searched at any depth"
+    );
+    let o = w.kb(&["--json", "find", "beacon", "docs", "--glob", "guide/*.kt"]);
+    assert_eq!(json(&o)["error"]["code"], "INVALID_INPUT");
+    let o = w.kb(&["--json", "find", "beacon", "--glob", "../docs"]);
+    assert_eq!(json(&o)["error"]["code"], "INVALID_INPUT");
+}
+
+#[test]
+fn find_counts_the_matches_a_file_has_beyond_the_first_twenty() {
+    let w = World::new(TOOLS);
+    write(
+        &w.host.join("src/many.txt"),
+        &(1..=43)
+            .map(|i| format!("beacon {i}\n"))
+            .collect::<String>(),
+    );
+    // The answer has room for more than twenty: the file is counted in full.
+    let v = json(&w.kb(&["--json", "find", "beacon", "--lines", "100"]));
+    assert_eq!(items(&v).len(), 43);
+    assert_eq!(v["result"]["total"], 43);
+    assert!(v["result"].get("total_is_minimum").is_none(), "{v:#}");
+    let text = stdout(&w.kb(&["find", "beacon"]));
+    assert!(text.contains("-- 28 of 43 (truncated"), "{text}");
+    // It has no room for more: twenty matches of a file are counted, and the total says so.
+    for i in 0..15 {
+        write(&w.host.join(format!("src/f{i:02}.txt")), "beacon\n");
+    }
+    let v = json(&w.kb(&["--json", "find", "beacon", "--lines", "10"]));
+    assert_eq!(v["result"]["total"], 35);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+    assert_eq!(
+        v["result"]["notes"][0],
+        "at least 35 match(es) in 16 file(s): 20 were counted in each of 1 file(s) that hold more"
+    );
+    let text = stdout(&w.kb(&["find", "beacon", "--lines", "10"]));
+    assert!(text.contains(" of 35+ (truncated"), "{text}");
+}
+
+#[test]
+fn find_shows_the_requested_context_and_the_matched_part_of_a_long_line() {
+    let w = World::new(TOOLS);
+    let mut lines: Vec<String> = (1..=40).map(|i| format!("row {i}")).collect();
+    for at in [4, 14, 24, 34, 39] {
+        lines[at] = format!("beacon {at}");
+    }
+    write(&w.host.join("src/rows.txt"), &lines.join("\n"));
+    let excerpts = |args: &[&str]| {
+        let v = json(&w.kb(&[&["--json", "find", "beacon"], args].concat()));
+        v["result"]["excerpts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    // Five matches are a list; asked for, the lines around each come with them.
+    assert!(excerpts(&[]).is_empty());
+    let shown = excerpts(&["-C", "1"]);
+    assert_eq!(shown.len(), 5);
+    assert_eq!(shown[0]["first_line"], 4);
+    assert_eq!(shown[0]["lines"].as_array().unwrap().len(), 3);
+    // None at all, when only the matching lines are wanted.
+    assert!(excerpts(&["--regex", "--context", "0"]).is_empty());
+    let single = |context: &[&str]| {
+        let v = json(&w.kb(&[&["--json", "find", "beacon 14"], context].concat()));
+        v["result"].get("excerpts").is_some()
+    };
+    assert!(single(&[]));
+    assert!(!single(&["--context", "0"]));
+
+    write(
+        &w.host.join("docs/long.md"),
+        &format!(
+            "{}the lighthouse keeper{}\n",
+            "word ".repeat(200),
+            " more".repeat(300)
+        ),
+    );
+    let text = stdout(&w.kb(&["find", "Lighthouse", "-i", "--context", "0"]));
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("the lighthouse keeper"),
+        "{text}"
+    );
+    assert_eq!(code(&w.kb(&["find", "Lighthouse"])), 16);
+}
+
+#[test]
+fn an_invalid_regular_expression_is_the_requests_error() {
+    let w = World::new(TOOLS);
+    let o = w.kb(&["--json", "find", "--regex", "beacon("]);
+    assert_eq!(code(&o), 64);
+    let error = &json(&o)["error"];
+    assert_eq!(error["code"], "INVALID_INPUT");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("\"beacon(\" is not a valid regular expression: "),
+        "{message}"
+    );
+}
+
+#[test]
 fn doc_lists_the_records_that_cite_a_document_outside_their_scope() {
     let w = World::new(TOOLS);
     // The policy is scoped to the auth module; the guide it was written from is under docs/.

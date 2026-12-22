@@ -37,7 +37,7 @@ pub(super) fn read_definition(path: &str, line: u32, end_line: Option<u32>) -> S
     let first = line.saturating_sub(2).max(1);
     let last = end
         .max(line.saturating_add(8))
-        .min(first.saturating_add(super::cmd_read::MAX_LINES as u32 - 1));
+        .min(first.saturating_add(EXCERPT_LINES as u32 - 1));
     format!("kb read {} {first} {last}", shell_word(path))
 }
 
@@ -68,7 +68,7 @@ fn attach_definition(
     match cmd_read::attach(&ws.roots.code, path, first, end, EXCERPT_LINES) {
         Some(excerpt) => {
             if let Some(next) = excerpt.next_line {
-                let last = end.min(next.saturating_add(cmd_read::MAX_LINES as u32 - 1));
+                let last = end.min(next.saturating_add(cmd_read::MAX_CALL_LINES as u32 - 1));
                 answer.next(format!("kb read {} {next} {last}", shell_word(path)));
             }
             answer.excerpts.push(excerpt);
@@ -101,13 +101,14 @@ fn attach_definitions(ws: &agent::Workspace, answer: &mut Answer, items: &[Item]
     answer.excerpts = cmd_read::attach_spans(&ws.roots.code, &spans);
 }
 
-/// Show a few located places (call sites, matches) with the lines around them. A place
-/// that is an import line is named by its item and not shown: what surrounds it is other
-/// imports.
-pub(super) fn attach_places(ws: &agent::Workspace, answer: &mut Answer, trail: u32) {
+/// Show located places (call sites, matches) with `lead` lines above and `trail` below
+/// each, as far as the excerpt lines of an answer reach. A place that is an import line is
+/// named by its item and not shown: what surrounds it is other imports.
+pub(super) fn attach_places(ws: &agent::Workspace, answer: &mut Answer, lead: u32, trail: u32) {
     let spans: Vec<(String, u32, u32)> = answer
         .items
         .iter()
+        .take(EXCERPT_LINES)
         .filter_map(|item| {
             let (path, line) = (item.path.as_ref()?, item.line?);
             let text = cmd_read::attach(&ws.roots.code, path, line, line, 1)?;
@@ -116,7 +117,7 @@ pub(super) fn attach_places(ws: &agent::Workspace, answer: &mut Answer, trail: u
             }
             Some((
                 path.clone(),
-                line.saturating_sub(LEAD_LINES).max(1),
+                line.saturating_sub(lead).max(1),
                 line.saturating_add(trail),
             ))
         })
@@ -552,10 +553,11 @@ pub fn callers(ctx: &Ctx, args: &CallersArgs) -> Result<CommandOutput> {
             ),
         );
     }
+    answer.at_least = outcome.at_least;
     answer.items = items;
     // A few call sites are what gets read next: show them with the answer.
     if found && (1..=FEW_PLACES).contains(&answer.items.len()) {
-        attach_places(&ws, &mut answer, TRAIL_LINES);
+        attach_places(&ws, &mut answer, LEAD_LINES, TRAIL_LINES);
     }
     if found && !textual_only {
         if let Some((path, line)) = &outcome.call_site

@@ -78,6 +78,9 @@ pub struct Item {
     pub confidence: Option<String>,
     /// Id of the [`Source`] that produced the item.
     pub source: String,
+    /// The bytes of `detail` that a search matched: a line cut for display keeps them.
+    #[serde(skip)]
+    pub focus: Option<(usize, usize)>,
 }
 
 impl Item {
@@ -106,6 +109,14 @@ impl Item {
         self.detail = (!d.trim().is_empty()).then_some(d);
         self
     }
+    /// The matched line `text` as the detail, `at` being the matched bytes: at most `max`
+    /// characters, around the match when it lies further in.
+    pub fn matched(self, text: &str, at: Option<(usize, usize)>, max: usize) -> Item {
+        let (detail, focus) = clip_around(text, at, max);
+        let mut item = self.detail(detail);
+        item.focus = focus;
+        item
+    }
     pub fn confidence(mut self, c: &str) -> Item {
         self.confidence = Some(c.into());
         self
@@ -127,8 +138,12 @@ pub struct Answer {
     /// Items found before bounding.
     pub total: usize,
     pub truncated: bool,
+    /// More were found than `total` counts.
     #[serde(skip)]
-    pub(crate) prioritize_code_matches: bool,
+    pub at_least: bool,
+    /// The items are in rank order, which the text keeps for the files it groups them by.
+    #[serde(skip)]
+    pub(crate) ranked: bool,
 }
 
 impl Answer {
@@ -143,7 +158,8 @@ impl Answer {
             excerpts: Vec::new(),
             total: 0,
             truncated: false,
-            prioritize_code_matches: false,
+            at_least: false,
+            ranked: false,
         }
     }
 
@@ -194,6 +210,9 @@ impl Answer {
             "notes": self.notes,
             "next": self.next,
         });
+        if self.at_least {
+            value["total_is_minimum"] = json!(true);
+        }
         if !self.excerpts.is_empty() {
             value["excerpts"] = json!(self.excerpts);
         }
@@ -233,7 +252,7 @@ impl Answer {
             // Group the hits that survived the selection budget by file, so that a path is
             // written once, without changing which hits are selected or their priority in
             // the structured answer. Ranked hits keep their files in rank order.
-            if self.prioritize_code_matches {
+            if self.ranked {
                 let mut order: Vec<Option<&str>> = Vec::new();
                 for item in &items {
                     if !order.contains(&item.path.as_deref()) {
@@ -288,7 +307,8 @@ impl Answer {
                 MAX_COLUMNS,
             ));
         }
-        let mut footer = format!("-- {} of {}", self.items.len(), self.total);
+        let more = if self.at_least { "+" } else { "" };
+        let mut footer = format!("-- {} of {}{more}", self.items.len(), self.total);
         if self.truncated {
             footer.push_str(" (truncated; --lines widens the bound)");
         }
@@ -343,9 +363,51 @@ fn render_item(item: &Item, tag_source: bool, repeat_path: bool) -> String {
         .map(|p| p.chars().count() + 2)
         .sum();
     let room = MAX_COLUMNS.saturating_sub(around).max(DETAIL_ROOM);
-    parts.push(clip(&single_line(d), room));
+    let line = single_line(d);
+    // The match, in the line as shown: runs of white space before it are one space there.
+    let shown = |byte: usize| {
+        let before = &d[..byte];
+        let gap = usize::from(before.ends_with(char::is_whitespace) && !before.trim().is_empty());
+        (single_line(before).len() + gap).min(line.len())
+    };
+    let focus = item
+        .focus
+        .map(|(start, end)| (shown(start), shown(end).max(shown(start))));
+    parts.push(clip_around(&line, focus, room).0);
     parts.extend(tags);
     parts.join("  ")
+}
+
+/// Clip to `max` characters like [`clip`], but keep the bytes `at` visible: when they lie
+/// beyond the cut, the text starts shortly before them, after a `…`. Returns the text and
+/// where the bytes are in it.
+fn clip_around(
+    s: &str,
+    at: Option<(usize, usize)>,
+    max: usize,
+) -> (String, Option<(usize, usize)>) {
+    let Some((start, end)) = at.filter(|&(start, end)| {
+        start <= end && s.is_char_boundary(start) && s.is_char_boundary(end)
+    }) else {
+        return (clip(s, max), None);
+    };
+    if s.chars().count() <= max || s[..end].chars().count() < max {
+        return (clip(s, max), Some((start, end)));
+    }
+    // A quarter of the room shows what stands before the match, unless the match needs it.
+    let matched = s[start..end].chars().count();
+    let lead = (max / 4).min(max.saturating_sub(matched + 2));
+    let from = s[..start]
+        .char_indices()
+        .rev()
+        .take(lead)
+        .last()
+        .map_or(start, |(index, _)| index);
+    let text = format!("…{}", clip(&s[from..], max.saturating_sub(1)));
+    let moved = |byte: usize| (byte - from + '…'.len_utf8()).min(text.len());
+    let focus = (moved(start), moved(end));
+    let focus = (text.is_char_boundary(focus.0) && text.is_char_boundary(focus.1)).then_some(focus);
+    (text, focus)
 }
 
 fn clip_path(path: &str, max: usize) -> String {
@@ -459,7 +521,7 @@ mod tests {
         assert!(text.contains("src/a.kt:3  needle\nmatch  :8  needle"));
         assert_eq!(bounded.to_json()["items"][1]["path"], "src/b.kt");
 
-        answer.prioritize_code_matches = true;
+        answer.ranked = true;
         let ranked = answer.bound(30);
         assert_eq!(ranked.to_json(), bounded.to_json());
         let lines: Vec<_> = ranked
@@ -506,6 +568,44 @@ mod tests {
                 .render()
                 .contains("\nsrc/a.kt\n3:let needle = 1;")
         );
+    }
+
+    #[test]
+    fn a_long_line_shows_the_part_that_matched() {
+        let line = format!("{}needle{}", "é ".repeat(300), " tail".repeat(200));
+        let start = line.find("needle").unwrap();
+        let item = Item::new("match", "rg").at("src/a.md", Some(3)).matched(
+            &line,
+            Some((start, start + 6)),
+            500,
+        );
+        let detail = item.detail.clone().unwrap();
+        assert_eq!(detail.chars().count(), 500);
+        assert!(detail.starts_with('…') && detail.contains("needle"));
+        let mut answer = Answer::new("find", "needle");
+        answer.items = vec![item];
+        let text = answer.bound(30).render();
+        let shown = text.lines().nth(1).unwrap();
+        assert!(shown.contains("é needle tail"), "{shown}");
+        assert!(shown.chars().count() <= MAX_COLUMNS, "{shown}");
+
+        // A match near the start leaves the line as it was.
+        let (text, focus) = clip_around("a needle in a haystack", Some((2, 8)), 12);
+        assert_eq!((text.as_str(), focus), ("a needle in…", Some((2, 8))));
+        // A match longer than the room is cut at its end.
+        let (text, _) = clip_around(&format!("ab{}", "x".repeat(50)), Some((2, 52)), 10);
+        assert_eq!(text, "…xxxxxxxx…");
+        assert_eq!(clip_around("abc", None, 2).0, "a…");
+    }
+
+    #[test]
+    fn a_total_that_is_a_lower_bound_says_so() {
+        let mut answer = sample(8);
+        answer.at_least = true;
+        let answer = answer.bound(5);
+        assert!(answer.render().contains("-- 3 of 8+ (truncated"));
+        assert_eq!(answer.to_json()["total_is_minimum"], true);
+        assert!(sample(2).to_json().get("total_is_minimum").is_none());
     }
 
     #[test]

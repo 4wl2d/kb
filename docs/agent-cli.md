@@ -32,8 +32,8 @@ describes.
 | `kb callers <symbol> [--file TEXT]` | the code that calls or references it, with the lines around a few call sites; when no line of the checkout reads as a declaration of the symbol or of its type, its textual uses and a note that says so | route `callers` |
 | `kb impact <symbol> [--depth 1..4] [--file TEXT]` | the code that depends on it, then the features, invariants and contracts of the affected files | route `impact` + knowledge |
 | `kb doc <path\|symbol>` | the source location, the ids and titles of the records that apply to or cite it, documentation anchors and `guidance` ids | knowledge (a symbol is located through route `sym` first) |
-| `kb read <path> [FIRST [LAST [[<path>] FIRST LAST]...]]` | numbered source lines with the full path (40 from FIRST by default, at most 80 per range), a continuation when the requested excerpt exceeds the window, and an end-of-file marker when it reaches the last line; several ranges in one call | host working tree |
-| `kb find "<text>" [--regex] [--glob GLOB]...` | matching lines, at most 20 per file; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. Bare Kotlin and Java identifier searches put code before imports and packages, and rotate through files within each group | route `find` |
+| `kb read <path> [FIRST [LAST]] [[<path>] FIRST LAST]... [--lines N]` | numbered source lines with the full path (40 from FIRST by default, at most 240 per call), a continuation when the requested excerpt exceeds that, and an end-of-file marker when it reaches the last line; several ranges in one call; locations as kb prints them (`<path>:12-40`) | host working tree |
+| `kb find "<text>" [PATH]... [--regex] [-i] [--glob GLOB]... [--context N]` | matching lines; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. For a bare identifier the lines that declare it come first, then its uses, imports, and data files, rotating through the files within each group | route `find` |
 | `kb check [FILE...] [--base REV] [--plan]` | the result of the checks for the changed files | registry command tools, knowledge validation, declared probes |
 | `kb run <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
 | `kb tools` | the routes, the tools and whether each is available here | registry |
@@ -93,12 +93,14 @@ next: kb callers refresh · kb doc app/auth/Login.kt
 * **Notes** (at most 3): fallbacks, limitations, policies that also apply, incomplete
   knowledge. **next** (at most 3): the kb command that usually follows.
 * **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut.
-  The command keeps the highest-priority items that fit the bound.
+  The command keeps the highest-priority items that fit the bound. A total that is a lower
+  bound is written `35+`, and JSON then has `"total_is_minimum": true`.
 
 Bounded answer text uses the effective `--lines` limit and at most 200 characters per
 line. Overlong locations keep their filename suffix and line, a name next to code text is
 clipped to 80 characters, and an item's code text keeps at least 120 characters after a
-long path, so a matched line is not cut to a stub that has to be asked for again. `--json`
+long path, so a matched line is not cut to a stub that has to be asked for again. Of a
+line that is longer, `find` shows the part around the match. `--json`
 returns the complete selected fields in the `kb.cli.v1` envelope, which is written on one
 line for an answer; the text of a line that a text search matched (`detail` of its `match`,
 `reference`, `caller` and `definition` items) is at most 500 characters there too. The
@@ -127,7 +129,13 @@ the next request:
   two, three or four of them. More are listed without lines.
 * `kb find` with exactly one match attaches the lines around it: three above, twenty
   below. Two to four matches come with three lines above and eight below each; five or
-  more are a list.
+  more are a list. `--context N` (`-C N`) attaches N lines above and below every match
+  instead, as far as the 80 lines reach, and `--context 0` none.
+* `kb find` reads 20 matching lines of a file. When all matches together leave room in the
+  answer, files that hold more are searched again, up to 1000 lines each, so that
+  `kb find 'fn ' src/lib.rs --lines 200` lists them all. Otherwise the total is a lower
+  bound, with the note `at least N match(es) in F file(s): 20 were counted in each of M
+  file(s) that hold more`.
 * `kb callers` with up to four callers attaches three lines above and eight below each
   call site.
 * `kb search` lists, after the records, up to eight code files whose names read like the
@@ -146,12 +154,19 @@ the next request:
   the declaration and not at the imports.
 * `kb show` gives the line of each anchored symbol and, for an anchored document, its
   length and where it speaks of the record (see [Feature documentation](#feature-documentation)).
-* `kb read` takes further ranges once FIRST and LAST of the first one are given:
-  `FILE FIRST LAST` groups, or `FIRST LAST` alone for another range of the file named last
-  (`kb read Login.kt 10 40 90 120 TokenStore.kt 1 30`). One call reads up to 12 ranges
-  (more are `INVALID_INPUT`) of at most 80 lines each and 240 lines in all. A range that
-  fails is reported in its place without costing the others; ranges beyond the 240 lines
-  are named in a closing `-- not read` line.
+* `kb read` takes several ranges: files with their lines, or `FIRST LAST` alone for another
+  range of the file named last (`kb read Login.kt 10 40 90 120 TokenStore.kt 1 30`). Lines
+  are also written `FIRST-LAST`, and a location is read as kb and other tools print it
+  (`Login.kt:10-40`, `Login.kt:12`, `Login.kt:12:5`). A file without a last line shows 40
+  lines, or `--lines N`, which also bounds the ranges that name one. One call reads up to
+  12 ranges (more are `INVALID_INPUT`) and 240 lines in all: a long range leaves room for
+  up to 80 lines of each one after it. A range that fails is reported in its place without
+  costing the others; ranges beyond the 240 lines are named in a closing `-- not read`
+  line.
+* A path may be given in full, with `./` or with inner `..`, as long as it is in the
+  checkout. In `kb find`, PATH is a file or a directory; a directory given as `--glob`
+  selects the files below it as well (one name without a `/`: every directory of that
+  name). PATH directories and pathless globs combine (`kb find text src --glob '*.kt'`).
 
 A match or call site that is an import line (`import`, `package`, `use`, `pub use`,
 `using`, `#include`, `from x import y`) is listed and not shown, and an excerpt is left
@@ -227,9 +242,9 @@ lookup that is still worth making, if there is one:
   what the question most likely meant, and says so in a note:
   * globs that select no file are read again without regard to letter case, then every
     glob without a `/` as "below the directories of that name" (`*tokenStore*` then
-    selects the files below `app/tokenstore/`); note `the glob(s) select no file as
-    written; searched without regard to case`, or `searched below the directories of
-    that name`;
+    selects the files below `app/tokenstore/`), then every path as the end of a longer
+    one; note `the glob(s) select no file as written; searched without regard to case`,
+    `searched below the directories of that name`, or `searched at any depth`;
   * a text of letters, digits, underscores and spaces that splits into two or three
     words, each of at least three letters (`refreshDelay`, `rotation window`), and that
     no line reads is answered with up to ten lines that hold all of its words, in any
@@ -238,8 +253,7 @@ lookup that is still worth making, if there is one:
     one, a regular expression and a declaration-shaped text are searched as written only;
   * a text that misses inside the single file the globs select is answered with the
     outline of that file as `declaration` items (exit 16, note `no line of the file
-    reads "<text>"; its declarations follow`, and `the outline was made from the first
-    20 matching lines of the file` when it is cut), so the next read can be aimed: in a
+    reads "<text>"; its declarations follow`), so the next read can be aimed: in a
     Markdown file (`.md`, `.markdown`, `.mdx`) its headings, in any other file the lines
     that open a declaration with a keyword written in lower case (`fn`, `def`, `class`,
     `struct`, `enum`, `trait`, `interface`, `func`, `function`, `fun`, `object`,
@@ -262,12 +276,17 @@ lookup that is still worth making, if there is one:
   answers as `kb sym` does: `no line writes`, or `does not occur`. When the type is
   declared in the checkout, the lexical answer lists the whole-word uses of the member's
   name, as lexical `impact` does in either case.
-* `kb read` reports ``no file matches `<name>` among the N file(s) of this checkout``, and
-  `` `<path>` ends at line N `` for a range past the end. An excerpt that reaches the last
-  line ends with `-- end of file (N lines)`; a continuation is clamped to the last line.
+* `kb read` reads the only file of a name that differs in letter case. Otherwise it reports
+  ``no file matches `<name>` among the N file(s) of this checkout``, with up to three
+  files whose paths hold the words of the name as the hint (`similar: src/panel_snap.rs`),
+  and `` `<path>` ends at line N `` for a range past the end. An excerpt that reaches the
+  last line ends with `-- end of file (N lines)`; a continuation is clamped to the last
+  line.
+* `kb find --regex` with a pattern the tool cannot read fails with `INVALID_INPUT` and the
+  reason, and is not handed to another tool.
 
-`kb find` through `ripgrep` searches every file that is not ignored, hidden files included
-(never `.git`), and enters submodule work trees. The text scan behind the `sym` and
+`kb find` through `ripgrep` searches every file that is not ignored, or that a glob or PATH
+names, hidden files included (never `.git`), and enters submodule work trees. The text scan behind the `sym` and
 `callers` misses, `find` through `git-grep` and the name matching of `read` use Git's
 listing of tracked and untracked files that are not ignored: hidden files included,
 submodules not. `read` opens any existing file given by its exact path, ignored or not.

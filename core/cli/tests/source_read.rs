@@ -101,8 +101,7 @@ fn read_takes_several_ranges_in_one_call() {
         "{result:#}"
     );
 
-    // Each range keeps the 80-line limit; the call as a whole stops at 240 lines and names
-    // the ranges it did not read.
+    // The call as a whole stops at 240 lines and names the ranges it did not read.
     let output = world.read(&[
         "B", "1", "80", "B", "81", "160", "B", "161", "240", "B", "241", "300", "A", "1", "5",
     ]);
@@ -125,14 +124,20 @@ fn read_takes_several_ranges_in_one_call() {
     assert_eq!(pairs, grouped);
     assert_eq!(pairs.matches("src/B.kt\n").count(), 2, "{pairs}");
 
-    // A range longer than the window is cut at 80 lines inside a call of several, and
-    // says where to resume; a call takes at most twelve ranges.
+    // A long range is shown as far as the call reaches, which leaves room for the ranges
+    // after it, and says where to resume; a call takes at most twelve ranges.
     let text = stdout(&world.read(&["B", "1", "100", "A", "1", "2"]));
     assert!(
-        text.contains("80:line 80\n-- truncated; resume at line 81 through 100\n"),
+        text.contains("\n100:line 100\nsrc/A.kt\n1:line 1\n"),
         "{text}"
     );
-    assert!(!text.contains("\n81:"), "{text}");
+    let text = stdout(&world.read(&["B", "1", "300", "A", "1", "2"]));
+    assert!(
+        text.contains(
+            "\n238:line 238\n-- truncated; resume at line 239 through 300 (end of file)\nsrc/A.kt\n1:line 1\n"
+        ),
+        "{text}"
+    );
     let mut thirteen = vec!["A", "1", "1"];
     for _ in 0..12 {
         thirteen.extend(["1", "1"]);
@@ -149,7 +154,7 @@ fn read_takes_several_ranges_in_one_call() {
     // When every range fails the call fails; a malformed group is a usage error.
     let output = world.read(&["Missing.kt", "1", "5", "Other.kt", "1", "5"]);
     assert_eq!(output.status.code(), Some(16));
-    let output = world.read(&["A", "1", "5", "B", "7"]);
+    let output = world.read(&["A", "1", "5", "7"]);
     assert_eq!(
         output.status.code(),
         Some(64),
@@ -161,35 +166,51 @@ fn read_takes_several_ranges_in_one_call() {
 #[test]
 fn read_marks_exact_continuation_for_line_and_byte_limits() {
     let world = Workspace::new();
-    let text: String = (1..=95).map(|line| format!("statement {line}\n")).collect();
+    let text: String = (1..=295)
+        .map(|line| format!("statement {line}\n"))
+        .collect();
     write(&world.host.join("source.txt"), &text);
-    let output = world.read(&["source.txt", "5", "88", "--json"]);
+    let output = world.read(&["source.txt", "5", "288", "--json"]);
     assert!(output.status.success());
     let result = json(&output);
     let excerpt = &result["result"];
     assert_eq!(excerpt["first_line"], 5);
-    assert_eq!(excerpt["last_line"], 84);
-    assert_eq!(excerpt["next_line"], 85);
-    assert_eq!(excerpt["lines"].as_array().unwrap().len(), 80);
-    assert_eq!(excerpt["lines"][79], "statement 84");
-    assert_eq!(excerpt["total_lines"], 95);
+    assert_eq!(excerpt["last_line"], 244);
+    assert_eq!(excerpt["next_line"], 245);
+    assert_eq!(excerpt["lines"].as_array().unwrap().len(), 240);
+    assert_eq!(excerpt["lines"][239], "statement 244");
+    assert_eq!(excerpt["total_lines"], 295);
 
     // The continuation stops at the last line the file has, and an excerpt that reaches
     // the end says so: neither invites a read past the file.
-    let clipped = stdout(&world.read(&["source.txt", "10", "200"]));
+    let clipped = stdout(&world.read(&["source.txt", "10", "400"]));
     assert!(
         clipped.ends_with(
-            "89:statement 89\n-- truncated; resume at line 90 through 95 (end of file)\n"
+            "249:statement 249\n-- truncated; resume at line 250 through 295 (end of file)\n"
         ),
         "{clipped}"
     );
-    let tail = stdout(&world.read(&["source.txt", "90", "200"]));
+    let tail = stdout(&world.read(&["source.txt", "290", "400"]));
     assert!(
-        tail.ends_with("95:statement 95\n-- end of file (95 lines)\n"),
+        tail.ends_with("295:statement 295\n-- end of file (295 lines)\n"),
         "{tail}"
     );
-    let inside = stdout(&world.read(&["source.txt", "90", "94"]));
-    assert!(inside.ends_with("94:statement 94\n"), "{inside}");
+    let inside = stdout(&world.read(&["source.txt", "290", "294"]));
+    assert!(inside.ends_with("294:statement 294\n"), "{inside}");
+
+    // --lines is the size of a range without a last line, and a bound for the others.
+    let sized = stdout(&world.read(&["source.txt", "10", "--lines", "3"]));
+    assert_eq!(
+        sized,
+        "source.txt\n10:statement 10\n11:statement 11\n12:statement 12\n"
+    );
+    let bounded = stdout(&world.read(&["source.txt", "10", "20", "--lines", "2"]));
+    assert!(
+        bounded.ends_with("11:statement 11\n-- truncated; resume at line 12 through 20\n"),
+        "{bounded}"
+    );
+    let default = stdout(&world.read(&["source.txt"]));
+    assert_eq!(default.lines().count(), 41, "{default}");
 
     let body = "x".repeat(20_000);
     write(&world.host.join("wide.txt"), &format!("{body}\n{body}\n"));
@@ -205,6 +226,96 @@ fn read_marks_exact_continuation_for_line_and_byte_limits() {
         stdout(&output),
         format!("wide.txt\n2:{body}\n-- end of file (2 lines)\n")
     );
+}
+
+#[test]
+fn read_takes_locations_as_kb_prints_them() {
+    let world = Workspace::new();
+    let numbered: String = (1..=90).map(|i| format!("line {i}\n")).collect();
+    write(&world.host.join("src/A.kt"), &numbered);
+    write(&world.host.join("src/B.kt"), &numbered);
+    let text = |args: &[&str]| {
+        let output = world.read(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            common::stderr(&output)
+        );
+        stdout(&output)
+    };
+    let expected = text(&["src/A.kt", "7", "9"]);
+    let absolute = world.host.join("src/A.kt");
+    for args in [
+        &["src/A.kt:7-9"][..],
+        &["src/A.kt", "7-9"],
+        &["A.kt:7-9"],
+        &["./src/../src/A.kt", "7", "9"],
+        &[absolute.to_str().unwrap(), "7", "9"],
+    ] {
+        assert_eq!(text(args), expected, "{args:?}");
+    }
+    // A line alone starts the range, with or without a column.
+    let from = text(&["src/A.kt", "7"]);
+    assert_eq!(from.lines().count(), 41);
+    assert_eq!(text(&["src/A.kt:7"]), from);
+    assert_eq!(text(&["src/A.kt:7:12"]), from);
+    // Several locations, each file with as many line numbers as it needs.
+    assert_eq!(
+        text(&["src/A.kt:7-8", "20-21", "src/B.kt:3-3", "A", "5"]),
+        [
+            text(&["src/A.kt", "7", "8"]),
+            text(&["src/A.kt", "20", "21"]),
+            text(&["src/B.kt", "3", "3"]),
+            text(&["src/A.kt", "5"]),
+        ]
+        .concat()
+    );
+    // A file whose own name ends like a location is read as named.
+    #[cfg(unix)]
+    {
+        write(&world.host.join("notes:7"), "colon\n");
+        assert!(text(&["notes:7"]).starts_with("notes:7\n1:colon\n"));
+    }
+    let output = world.read(&["src/A.kt", "0", "3"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(common::stderr(&output).contains("lines are numbered from 1"));
+}
+
+#[test]
+fn a_path_that_names_no_file_is_answered_with_the_nearest_ones() {
+    let world = Workspace::new();
+    for path in [
+        "docs/GUIDE.md",
+        "src/panel_snap.rs",
+        "src/bin/menu_bar/main.rs",
+        "src/main.rs",
+        "src/panel.rs",
+    ] {
+        write(&world.host.join(path), "content\n");
+    }
+    // The only file of that name in another letter case is read, under its real name.
+    let output = world.read(&["guide.md"]);
+    assert!(output.status.success(), "{}", common::stderr(&output));
+    assert!(stdout(&output).starts_with("docs/GUIDE.md\n"));
+    let hint = |path: &str| {
+        let output = world.read(&[path, "--json"]);
+        let error = &json(&output)["error"];
+        assert_eq!(error["code"], "NOT_FOUND");
+        error["hint"].as_str().map(str::to_owned)
+    };
+    assert_eq!(
+        hint("src/ui/panel_snap.rs").as_deref(),
+        Some("similar: src/panel_snap.rs")
+    );
+    assert_eq!(
+        hint("src/bin/menu_bar.rs").as_deref(),
+        Some("similar: src/bin/menu_bar/main.rs")
+    );
+    assert_eq!(
+        hint("docs/GUIDELINES.md").as_deref(),
+        Some("similar: docs/GUIDE.md")
+    );
+    assert_eq!(hint("src/billing.rs"), None);
 }
 
 #[test]
@@ -248,7 +359,13 @@ fn read_distinguishes_absence_and_ambiguity_and_prefers_the_exact_path() {
 fn read_refuses_traversal_git_metadata_and_binary_content() {
     let world = Workspace::new();
     write(&world.sandbox.path().join("outside.txt"), "not source\n");
-    for path in ["../outside.txt", ".git/config"] {
+    let outside = world.sandbox.path().join("outside.txt");
+    for path in [
+        "../outside.txt",
+        "src/../../outside.txt",
+        outside.to_str().unwrap(),
+        ".git/config",
+    ] {
         let output = world.read(&[path, "--json"]);
         assert_eq!(json(&output)["error"]["code"], "UNSAFE_PATH");
     }
