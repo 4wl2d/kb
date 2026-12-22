@@ -8,6 +8,7 @@
 
 pub mod codegraph;
 pub mod command;
+pub mod evidence;
 pub mod exec;
 pub mod grep;
 pub mod provider;
