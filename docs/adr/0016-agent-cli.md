@@ -81,8 +81,18 @@ system: kb loads no code, discovers nothing and installs nothing.
 ### Latency against commit-bound correctness
 
 Interactive lookups use the host's live CodeGraph index, brought up to date with the
-tool's incremental `sync` before every query (`sync = "auto"`, about 0.2 s on a mid-size
-repository) and reported as `index synced, complete` or with its pending changes. kb never
+tool's incremental `sync` before the query (`sync = "auto"`, about 0.2 s on a mid-size
+repository and much more on a busy machine) and reported as `index synced, complete` or
+with its pending changes. The sync is left out when the commit, `git status`, the metadata
+of the files it lists, the Git index (also of the submodules), the tool's configuration, its
+program and the index database are those of the last complete sync. This is an approximation:
+the sync does not ask Git what changed, it compares the size and time of every file with the
+index. The comparison holds as long as everything `git status` hides is covered on its own
+(sparse checkouts and marked files through the Git index, submodules that are filled or
+emptied, `info/exclude`, `codegraph.json`); what stays uncovered is listed in
+`tools/codegraph/freshness.rs`. `codegraph status` alone is not enough, because it reports
+nothing pending after a change of an ignore rule or inside an embedded repository. Where the
+comparison is not possible, every lookup syncs. kb never
 creates a tool index; a missing index makes that tool unavailable and routing falls back.
 The commit-bound path stays for what needs historical correctness: `context --with-code`,
 `impact --deep`, coverage fan-in and the `code-provider` adapter, whose answers name the
@@ -96,12 +106,21 @@ A check is (1) a `command` tool whose `paths` globs match a changed file, (2) va
 of the profile's knowledge when knowledge files changed, (3) with `--base` and a host
 repository, the static probes records declare (`kb verify`); without a host they are skipped
 with a note. kb runs configured commands: argv without a shell,
-in the code root, with the tool's deadline and output limits, `{files}` expanded to the
+in the code root, with the tool's deadline, `{files}` expanded to the
 matched files. The rule of ADR 0015 holds unchanged: nothing a record supplies is ever
 executed. Commands come only from the registry of the KB checkout that supplies the engine,
 which is the same trust root as the `kb` binary the user already runs; a registry change
 is reviewed like engine code. `--plan` lists what would run. Any failure is
 `CHECKS_FAILED` (46) with the full answer printed.
+
+The commands of `kb check` and `kb run` are builds and tests: slow, noisy, and worth
+running once. Their output is therefore evidence and not a lookup result. No amount of
+output ends them; a failure shows the lines that locate it and the end of the output; all
+of it stays in a private log in the cache, whose path the answer names. A `kb run` command
+that ran and failed is `COMMAND_FAILED` (47), distinct from `TOOL_UNAVAILABLE` (65): the
+caller has to fix the code, not the tool setup. A command does not outlive the caller that
+waits for it: kb passes signals on and notices when the process that started it is gone.
+Only a kb that is itself killed with `SIGKILL` leaves its command running.
 
 ### Feature documentation
 
@@ -163,5 +182,6 @@ CodeGraph's `callees` and `affected` commands as project capabilities.
   uploader or plugin system and makes no LLM calls; it now does route to external code
   tools and run configured checks.
 * Versions: skill protocol 3; CLI protocol stays `kb.cli.v1` (new commands, the answer
-  result and the error codes `CHECKS_FAILED` 46 and `TOOL_UNAVAILABLE` 65 are additive);
+  result and the error codes `CHECKS_FAILED` 46, `COMMAND_FAILED` 47 and
+  `TOOL_UNAVAILABLE` 65 are additive);
   document schema 2 and index schema 2 are unchanged; new `tools.toml` schema 1.

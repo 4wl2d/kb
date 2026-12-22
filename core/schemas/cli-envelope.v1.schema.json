@@ -252,6 +252,16 @@
         {
           "properties": {
             "code": {
+              "const": "COMMAND_FAILED"
+            },
+            "exit_code": {
+              "const": 47
+            }
+          }
+        },
+        {
+          "properties": {
+            "code": {
               "const": "RUNTIME_INCOMPATIBLE"
             },
             "exit_code": {
@@ -434,6 +444,7 @@
             "IMPACT_UNACKNOWLEDGED",
             "CONFLICT",
             "CHECKS_FAILED",
+            "COMMAND_FAILED",
             "RUNTIME_INCOMPATIBLE",
             "UPDATE_CONFLICT",
             "MIGRATION_FAILED",

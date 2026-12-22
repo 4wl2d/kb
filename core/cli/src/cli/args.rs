@@ -979,35 +979,48 @@ pub struct FindArgs {
     /// Text to search for (fixed string, smart case)
     #[arg(value_name = "TEXT")]
     pub text: String,
+    /// Search only these files, or below these directories
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<String>,
     /// Treat TEXT as a regular expression
     #[arg(long)]
     pub regex: bool,
-    /// Restrict to paths matching this glob; `!glob` excludes (repeatable)
-    #[arg(long = "glob", value_name = "GLOB")]
+    /// Ignore letter case also when TEXT holds an upper-case letter
+    #[arg(long, short = 'i')]
+    pub ignore_case: bool,
+    /// Restrict to paths matching this glob; a directory selects the files below it,
+    /// `!glob` excludes (repeatable)
+    #[arg(long = "glob", short = 'g', value_name = "GLOB")]
     pub globs: Vec<String>,
+    /// Show N lines above and below each match (at most 80 lines in all); 0 shows the
+    /// matching lines alone (default: the lines around one to four matches)
+    #[arg(long, short = 'C', value_name = "N", value_parser = clap::value_parser!(u32).range(0..=40))]
+    pub context: Option<u32>,
     #[command(flatten)]
     pub answer: AnswerArgs,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct ReadArgs {
-    /// Code-root-relative path, unique path suffix, or unique file stem
+    /// Path in the checkout, unique path suffix, or unique file stem; FILE:LINE and
+    /// FILE:FIRST-LAST name the lines as well
     #[arg(value_name = "FILE")]
     pub file: String,
-    /// First line (1-based, default 1)
-    #[arg(value_name = "FIRST", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
-    pub first: u32,
-    /// Last line, inclusive (default FIRST + 39)
-    #[arg(value_name = "LAST", value_parser = clap::value_parser!(u32).range(1..))]
-    pub last: Option<u32>,
-    /// Further ranges read in the same call: FILE FIRST LAST, or FIRST LAST for the same file
-    #[arg(value_name = "[FILE] FIRST LAST")]
-    pub more: Vec<String>,
+    /// First line (default 1) and last line, inclusive (default: 40 lines), also written
+    /// FIRST-LAST; then further ranges for the same call: FIRST LAST of the same file, or
+    /// another FILE and its lines
+    #[arg(value_name = "FIRST LAST")]
+    pub ranges: Vec<String>,
+    /// Lines to show of a range that names no last line, and at most of any range (at
+    /// most 240 in one call)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct CheckArgs {
-    /// Changed files (code-root-relative); default: the work tree's changes against --base
+    /// Changed files, each in the work tree or deleted since HEAD; default: the work tree's
+    /// changes against --base
     #[arg(value_name = "FILE")]
     pub files: Vec<String>,
     /// Base revision for the changed files (default HEAD); also runs declared probes
@@ -1023,6 +1036,10 @@ pub struct CheckArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ToolsArgs {
+    /// Every route and capability on as few lines as they need, and the tools that are
+    /// missing; not bounded by --lines
+    #[arg(long)]
+    pub brief: bool,
     /// Maximum lines of text output (minimum 5, capped at 200, default 30)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(5..))]
     pub lines: Option<u64>,
@@ -1032,6 +1049,10 @@ pub struct ToolsArgs {
 pub struct RunArgs {
     #[command(flatten)]
     pub answer: AnswerArgs,
+    /// Print the output lines themselves, up to 200 and without item prefixes; long lines
+    /// are not cut at the width of an answer
+    #[arg(long)]
+    pub detail: bool,
     /// Project capability declared by an exec tool in tools.toml (listed by `kb tools`)
     #[arg(value_name = "CAPABILITY")]
     pub capability: String,

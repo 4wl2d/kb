@@ -27,13 +27,9 @@ impl Env {
         let env_root = crate::launcher::resolve::env_root();
         let found =
             crate::launcher::resolve::find(&cwd, root, env_root.as_deref().map(Path::new), host);
-        let kb_root = found.map(|f| f.dir).ok_or_else(|| {
-            KbError::new(
-                ErrorCode::ConfigInvalid,
-                "cannot find the KB root (no core/release.toml or .kb/core/release.toml in this directory or above)",
-            )
-            .with_hint("run kb inside a KB checkout or a host repository that mounts one at .kb, or pass --root <dir>")
-        })?;
+        let kb_root = found
+            .map(|f| f.dir)
+            .ok_or_else(|| crate::launcher::resolve::not_found(&cwd, host))?;
         let kb_root =
             crate::util::canonicalize(&kb_root).map_err(|e| KbError::io(kb_root.display(), e))?;
         let manifest_path = kb_root.join(MANIFEST_PATH);
@@ -43,11 +39,9 @@ impl Env {
                 format!("cannot read {}: {e}", manifest_path.display()),
             )
         })?;
-        let manifest = ReleaseManifest::parse(&text)?;
-        let cache_dir = match std::env::var_os("KB_CACHE_DIR") {
-            Some(v) if !v.is_empty() => absolutize(&cwd, Path::new(&v)),
-            _ => kb_root.join(".cache"),
-        };
+        let manifest = ReleaseManifest::parse(&text)
+            .map_err(|e| e.with_hint(crate::versions::runtime_hint(&kb_root)))?;
+        let cache_dir = cache_dir(&kb_root);
         Ok(Env {
             kb_root,
             cwd,
@@ -65,10 +59,11 @@ impl Env {
     }
 }
 
-fn absolutize(cwd: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
+/// The cache of the KB checkout at `kb_root`: `$KB_CACHE_DIR`, relative to the current
+/// directory, or `.cache`.
+pub fn cache_dir(kb_root: &Path) -> PathBuf {
+    match std::env::var_os("KB_CACHE_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::env::current_dir().unwrap_or_default().join(dir),
+        None => kb_root.join(".cache"),
     }
 }

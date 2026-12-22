@@ -6,6 +6,7 @@ use serde_json::json;
 use super::Ctx;
 use super::args::SchemaArgs;
 use crate::error::{ErrorCode, KbError, Result};
+use crate::launcher::fingerprint::has_sources;
 use crate::output::CommandOutput;
 use crate::schema_export::{SCHEMAS_DIR, check, generate, write};
 
@@ -23,6 +24,13 @@ pub fn run(ctx: &Ctx, args: &SchemaArgs) -> Result<CommandOutput> {
             lines(&changes)
         };
         let result = json!({"dir": SCHEMAS_DIR, "schemas": schemas, "changes": changes});
+        return Ok(CommandOutput::new(result, text));
+    }
+    // The generated schemas belong to the engine, which such a checkout does not carry.
+    if !has_sources(root) && !root.join(SCHEMAS_DIR).exists() {
+        let why = format!("no {SCHEMAS_DIR} in this checkout without engine sources");
+        let text = format!("{why}: nothing to check\n");
+        let result = json!({"dir": SCHEMAS_DIR, "schemas": schemas, "in_sync": true, "drift": [], "skipped": why});
         return Ok(CommandOutput::new(result, text));
     }
     let drift = check(root)?;

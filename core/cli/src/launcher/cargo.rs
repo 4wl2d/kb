@@ -1,5 +1,7 @@
 //! Source builds of a checkout's engine: `cargo build --release --locked -p kb` with the
-//! pinned toolchain, in the checkout, into a Cargo target directory.
+//! pinned toolchain, in the checkout, into a Cargo target directory. Where the `rustc` on
+//! PATH is another one but rustup has the pinned toolchain installed, both run through
+//! `rustup run <release>`; a toolchain is never installed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,20 +18,33 @@ pub struct Rustc {
     pub release: String,
     /// `host:` value, e.g. `aarch64-apple-darwin`.
     pub host: String,
+    /// The toolchain runs through `rustup run <release>`; its own `rustc`.
+    pub through_rustup: Option<PathBuf>,
 }
 
-pub fn rustc(root: &Path) -> Option<Rustc> {
-    let out = Command::new("rustc")
-        .arg("-vV")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+/// `program` in the checkout, through `rustup run <toolchain>` when one is named.
+fn command(root: &Path, program: &str, toolchain: Option<&str>) -> Command {
+    let mut cmd = match toolchain {
+        None => Command::new(program),
+        Some(t) => {
+            let mut c = Command::new("rustup");
+            c.args(["run", t, program]).env("RUSTUP_AUTO_INSTALL", "0");
+            c
+        }
+    };
+    cmd.current_dir(root).stdin(Stdio::null());
+    cmd
+}
+
+fn stdout_of(cmd: &mut Command) -> Option<String> {
+    let out = cmd.stderr(Stdio::null()).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn rustc(root: &Path, toolchain: Option<&str>) -> Option<Rustc> {
+    let text = stdout_of(command(root, "rustc", toolchain).arg("-vV"))?;
     let field = |key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key))
@@ -40,14 +55,32 @@ pub fn rustc(root: &Path) -> Option<Rustc> {
         version_line: text.lines().next().unwrap_or_default().to_string(),
         release: field("release:"),
         host: field("host:"),
+        through_rustup: None,
     })
 }
 
-/// Fail unless rustc is the pinned toolchain (`rust_toolchain` in core/release.toml). A
-/// channel name instead of a version can only be honored through rustup. With
-/// `KB_ALLOW_TOOLCHAIN_MISMATCH=1` a mismatch is a warning.
+/// The pinned release as an installed rustup toolchain.
+fn rustup_toolchain(root: &Path, pinned: &str) -> Option<Rustc> {
+    if !which("rustup") {
+        return None;
+    }
+    let found = rustc(root, Some(pinned)).filter(|r| r.release == pinned)?;
+    // `rustup run` leaves PATH as it is where rustup has no proxies in front (packaged
+    // installs), so cargo is told which rustc belongs to it.
+    let sysroot = stdout_of(command(root, "rustc", Some(pinned)).args(["--print", "sysroot"]))?;
+    let exe = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
+    Some(Rustc {
+        through_rustup: Some(Path::new(sysroot.trim()).join(exe)),
+        ..found
+    })
+}
+
+/// The pinned toolchain (`rust_toolchain` in core/release.toml): the rustc on PATH, else the
+/// one rustup has installed under that release, else an error. A channel name instead of a
+/// version can only be honored through rustup. With `KB_ALLOW_TOOLCHAIN_MISMATCH=1` a
+/// mismatch is a warning.
 pub fn check_toolchain(root: &Path, pinned: &str, quiet: bool) -> Result<Rustc> {
-    let found = rustc(root);
+    let found = rustc(root, None);
     let numeric =
         pinned.split('.').count() >= 2 && pinned.starts_with(|c: char| c.is_ascii_digit());
     if let Some(r) = &found
@@ -55,10 +88,13 @@ pub fn check_toolchain(root: &Path, pinned: &str, quiet: bool) -> Result<Rustc> 
     {
         return Ok(r.clone());
     }
+    if numeric && let Some(r) = rustup_toolchain(root, pinned) {
+        return Ok(r);
+    }
     let have = found.as_ref().map_or("(not found)", |r| r.release.as_str());
     let msg = format!(
         "rustc {have} is not the pinned toolchain {pinned} (core/release.toml rust_toolchain); \
-         install it with rustup (it reads rust-toolchain.toml), or set \
+         install it with `rustup toolchain install {pinned}`, or set \
          KB_ALLOW_TOOLCHAIN_MISMATCH=1 to build anyway"
     );
     if std::env::var("KB_ALLOW_TOOLCHAIN_MISMATCH").as_deref() == Ok("1") {
@@ -83,17 +119,31 @@ pub fn target_dir(cwd: &Path, root: &Path) -> PathBuf {
     }
 }
 
-/// Build the engine of `root` (fingerprint `fp`) and return the binary's path. Cargo output
-/// goes to stderr. `target` selects a Rust target other than rustc's host.
-pub fn build(root: &Path, fp: &str, target: Option<&str>, target_dir: &Path) -> Result<PathBuf> {
-    if !which("cargo") {
+/// Build the engine of `root` (fingerprint `fp`) with the toolchain [`check_toolchain`] found
+/// and return the binary's path. Cargo output goes to stderr. `target` selects a Rust target
+/// other than rustc's host.
+pub fn build(
+    root: &Path,
+    fp: &str,
+    rustc: &Rustc,
+    target: Option<&str>,
+    target_dir: &Path,
+) -> Result<PathBuf> {
+    if rustc.through_rustup.is_none() && !which("cargo") {
         return Err(KbError::new(
             ErrorCode::BootstrapFailed,
             "cargo is not on PATH",
         )
         .with_hint("install Rust (rustup reads rust-toolchain.toml), or install the release runtime with `kb engine install`"));
     }
-    let mut cmd = Command::new("cargo");
+    let toolchain = rustc
+        .through_rustup
+        .as_ref()
+        .map(|_| rustc.release.as_str());
+    let mut cmd = command(root, "cargo", toolchain);
+    if let Some(exe) = &rustc.through_rustup {
+        cmd.env("RUSTC", exe);
+    }
     cmd.args([
         "build",
         "--release",
@@ -103,13 +153,11 @@ pub fn build(root: &Path, fp: &str, target: Option<&str>, target_dir: &Path) -> 
         "--manifest-path",
     ])
     .arg(root.join("Cargo.toml"))
-    .current_dir(root)
     .env("CARGO_TARGET_DIR", target_dir)
     .env_remove("CARGO_BUILD_TARGET")
     // kbw-era engines compile the fingerprint in from this variable; newer ones compute
     // it in build.rs.
     .env("KBW_BUILD_FINGERPRINT", fp)
-    .stdin(Stdio::null())
     .stdout(std::io::stderr());
     if let Some(t) = target {
         cmd.args(["--target", t]);

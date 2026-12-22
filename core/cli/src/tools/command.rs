@@ -1,24 +1,24 @@
 //! `command` adapter: run a configured check for the files that trigger it. The argv comes
 //! only from the registry of the KB checkout that supplies the engine; it is started
-//! without a shell, in the code root, under the tool's deadline and output limits.
+//! without a shell, in the code root, under the tool's deadline.
 
-use super::{Probe, Roots, ToolSpec, run_tool};
+use std::path::Path;
+
+use super::{Probe, Roots, ToolSpec, run_recorded};
 use crate::error::Result;
+use crate::process::Recorded;
+use crate::runlog::RunLog;
 
-/// Result of one check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    Passed,
-    Failed(i32),
-    /// Deadline, output limit or start failure.
-    Error(String),
-}
+/// The whole argument of `run` that stands for the matched files.
+pub const FILES: &str = "{files}";
 
-#[derive(Debug, Clone)]
-pub struct CheckRun {
-    pub status: Status,
-    /// Last lines of the combined output (stdout, then stderr) of a failed check, at most `tail`.
-    pub tail: Vec<String>,
+/// What the check looks at: a tool that is not given the files covers the whole project.
+pub fn coverage(tool: &ToolSpec, files: &[String]) -> String {
+    if tool.run.iter().any(|a| a == FILES) {
+        format!("{} file(s)", files.len())
+    } else {
+        "the whole project".into()
+    }
 }
 
 /// Expand `run`: the whole argument `{files}` becomes the matched files; leading `{kb}` /
@@ -26,7 +26,7 @@ pub struct CheckRun {
 pub fn argv(tool: &ToolSpec, roots: &Roots, files: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for a in &tool.run {
-        if a == "{files}" {
+        if a == FILES {
             out.extend(files.iter().cloned());
         } else if let Some(rest) = a.strip_prefix("{kb}") {
             out.push(format!("{}{rest}", roots.kb.display()));
@@ -39,48 +39,18 @@ pub fn argv(tool: &ToolSpec, roots: &Roots, files: &[String]) -> Vec<String> {
     out
 }
 
+/// Run the check and keep what it printed. An error means that it could not be started.
 pub fn run(
     tool: &ToolSpec,
     probe: &Probe,
     roots: &Roots,
     files: &[String],
-    tail: usize,
-) -> Result<CheckRun> {
-    let program = std::path::PathBuf::from(probe.program.as_deref().unwrap_or_default());
+    cache_dir: &Path,
+) -> Result<Recorded> {
+    let program = Path::new(probe.program.as_deref().unwrap_or_default());
     let args = argv(tool, roots, files);
-    let out = match run_tool(&program, &args, roots, tool.timeout()) {
-        Ok(out) => out,
-        Err(e) => {
-            return Ok(CheckRun {
-                status: Status::Error(e.message),
-                tail: Vec::new(),
-            });
-        }
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let status = if out.exit_code == 0 {
-        Status::Passed
-    } else {
-        Status::Failed(out.exit_code)
-    };
-    let pick = |text: &str| -> Vec<String> {
-        let lines: Vec<String> = text
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .map(str::to_string)
-            .collect();
-        lines[lines.len().saturating_sub(tail)..].to_vec()
-    };
-    // Tools print their verdict last: stdout's end, then stderr's (e.g. `test result:
-    // FAILED` followed by `error: test failed`).
-    let tail = if status == Status::Passed {
-        Vec::new()
-    } else {
-        pick(&format!("{stdout}\n{stderr}"))
-    };
-    Ok(CheckRun { status, tail })
+    let log = RunLog::new(cache_dir, &tool.id);
+    run_recorded(program, &args, roots, tool.timeout(), &tool.env, log)
 }
 
 #[cfg(test)]

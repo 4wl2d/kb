@@ -8,12 +8,16 @@
 
 pub mod codegraph;
 pub mod command;
+pub mod evidence;
 pub mod exec;
 pub mod grep;
 pub mod provider;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -25,7 +29,8 @@ use crate::model::ProfileLocation;
 use crate::model::tools::{
     AdapterKind, Capability, TOOLS_FILE, ToolSpec, ToolsConfig, parse_tools,
 };
-use crate::process::{Limits, capture};
+use crate::process::{End, Limits, RecordLimits, Recorded, capture, record};
+use crate::runlog::RunLog;
 use crate::source::{SourceTree, WorkingTreeSource};
 use crate::util::PathExt;
 
@@ -93,7 +98,7 @@ pub struct Probe {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// First line of the tool's `--version`, when asked.
+    /// First line of the tool's `--version`, when asked (never for CodeGraph).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,9 +162,65 @@ fn is_executable(p: &Path) -> bool {
     true
 }
 
+/// The command that prints a tool's version: program, arguments and environment.
+type VersionCommand<'a> = (PathBuf, Vec<String>, &'a BTreeMap<String, String>);
+
 /// Probe availability. `ask_version` runs `<program> --version` (bounded) for adapters
-/// that report their tool; command tools are only resolved, never started.
+/// that report their tool. Command tools are only resolved, and so is CodeGraph, whose
+/// version comes with the state of its index.
 pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
+    let mut p = resolve(tool, roots);
+    if ask_version && let Some(command) = version_command(tool, &p) {
+        set_version(&mut p, tool, &command, &version_of(&command));
+    }
+    p
+}
+
+/// Version commands `kb tools` runs at the same time.
+const PROBES_AT_ONCE: usize = 8;
+
+/// [`probe`] with versions for a whole registry, in its order: side by side, and once for
+/// entries that share a program.
+pub fn probe_all(tools: &[ToolSpec], roots: &Roots) -> Vec<Probe> {
+    let mut probes: Vec<Probe> = tools.iter().map(|t| resolve(t, roots)).collect();
+    let wanted: Vec<Option<VersionCommand>> = tools
+        .iter()
+        .zip(&probes)
+        .map(|(tool, probe)| version_command(tool, probe))
+        .collect();
+    let commands: Vec<&VersionCommand> = wanted
+        .iter()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let next = AtomicUsize::new(0);
+    let versions: BTreeMap<&VersionCommand, Result<String>> = std::thread::scope(|scope| {
+        let ask = || {
+            let mut answers = Vec::new();
+            while let Some(command) = commands.get(next.fetch_add(1, Ordering::Relaxed)) {
+                answers.push((*command, version_of(command)));
+            }
+            answers
+        };
+        let workers: Vec<_> = (0..commands.len().min(PROBES_AT_ONCE))
+            .map(|_| scope.spawn(ask))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a version probe does not panic"))
+            .collect()
+    });
+    for ((tool, probe), command) in tools.iter().zip(&mut probes).zip(&wanted) {
+        if let Some(command) = command {
+            set_version(probe, tool, command, &versions[&command]);
+        }
+    }
+    probes
+}
+
+/// Is the tool's program here? Runs nothing.
+fn resolve(tool: &ToolSpec, roots: &Roots) -> Probe {
     let mut p = Probe {
         id: tool.id.clone(),
         adapter: tool.adapter,
@@ -170,14 +231,6 @@ pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
     };
     if tool.adapter == AdapterKind::GitGrep {
         p.available = true;
-        if ask_version {
-            p.version = version_of(
-                Path::new("git"),
-                &["--version".to_string()],
-                &std::collections::BTreeMap::new(),
-            )
-            .ok();
-        }
         return p;
     }
     let Some(program) = tool.program.as_deref() else {
@@ -192,45 +245,48 @@ pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
     };
     p.program = Some(path.display().to_string());
     p.available = true;
-    let version_args: Vec<String> = match tool.adapter {
-        AdapterKind::Command => Vec::new(),
-        AdapterKind::Exec => tool
-            .version_args
-            .clone()
-            .unwrap_or_else(|| vec!["--version".into()]),
-        AdapterKind::CodeProvider => tool
-            .args
-            .iter()
-            .cloned()
-            .chain(["--version".to_string()])
-            .collect(),
-        _ => vec!["--version".into()],
-    };
-    if ask_version && !version_args.is_empty() {
-        match version_of(&path, &version_args, &tool.env) {
-            Ok(v) => p.version = Some(v),
-            Err(e) => {
-                p.available = false;
-                p.reason = Some(format!(
-                    "`{program} {}` failed: {}",
-                    version_args.join(" "),
-                    e.message
-                ));
-            }
-        }
-    }
     p
 }
 
-fn version_of(
-    program: &Path,
-    args: &[String],
-    env: &std::collections::BTreeMap<String, String>,
-) -> Result<String> {
+fn version_command<'a>(tool: &'a ToolSpec, probe: &Probe) -> Option<VersionCommand<'a>> {
+    let version = || "--version".to_string();
+    let args = match tool.adapter {
+        AdapterKind::Command | AdapterKind::Codegraph => return None,
+        AdapterKind::GitGrep => return Some(("git".into(), vec![version()], &tool.env)),
+        AdapterKind::Exec => tool.version_args.clone().unwrap_or_else(|| vec![version()]),
+        AdapterKind::CodeProvider => tool.args.iter().cloned().chain([version()]).collect(),
+        AdapterKind::Ripgrep => vec![version()],
+    };
+    (!args.is_empty()).then_some((probe.program.as_ref()?.into(), args, &tool.env))
+}
+
+fn set_version(
+    probe: &mut Probe,
+    tool: &ToolSpec,
+    (_, args, _): &VersionCommand,
+    version: &Result<String>,
+) {
+    match version {
+        Ok(v) => probe.version = Some(v.clone()),
+        // The built-in `git grep` answers with the Git that kb itself needs.
+        Err(_) if tool.adapter == AdapterKind::GitGrep => {}
+        Err(e) => {
+            probe.available = false;
+            probe.reason = Some(format!(
+                "`{} {}` failed: {}",
+                tool.program.as_deref().unwrap_or_default(),
+                args.join(" "),
+                e.message
+            ));
+        }
+    }
+}
+
+fn version_of((program, args, env): &VersionCommand) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     tool_env(&mut cmd);
-    cmd.envs(env);
+    cmd.envs(*env);
     let out = capture(
         &mut cmd,
         &[],
@@ -245,16 +301,17 @@ fn version_of(
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let name = program
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let line = line.trim();
-    Ok(if line.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("{name} {line}")
-    } else {
-        line.to_string()
-    })
+    Ok(version_name(program, line.trim()))
+}
+
+/// How answers name a tool: its version line, after the program name when that is a bare
+/// number.
+fn version_name(program: &Path, line: &str) -> String {
+    if !line.starts_with(|c: char| c.is_ascii_digit()) {
+        return line.to_string();
+    }
+    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name} {line}")
 }
 
 /// Environment shared by every tool kb starts: no telemetry, update checks or daemons.
@@ -291,6 +348,12 @@ pub struct Outcome {
     pub call_site: Option<(String, u32)>,
     /// Files of the affected code (`impact`), for relating them to knowledge.
     pub files: Vec<String>,
+    /// The tool found more than `items`.
+    pub at_least: bool,
+    /// Files a text search covered, when the tool says so.
+    pub searched: Option<usize>,
+    /// How many items the tool counted, when it returned only the first of them.
+    pub total: Option<usize>,
 }
 
 impl Outcome {
@@ -302,6 +365,9 @@ impl Outcome {
             notes: Vec::new(),
             call_site: None,
             files: Vec::new(),
+            at_least: false,
+            searched: None,
+            total: None,
         }
     }
 }
@@ -328,7 +394,7 @@ pub fn answer_code(
     };
     run_route(route, roots, name, &query.name, |tool, probe| {
         match tool.adapter {
-            AdapterKind::Codegraph => Some(codegraph::query(tool, probe, roots, query)),
+            AdapterKind::Codegraph => Some(codegraph::query(registry, tool, probe, roots, query)),
             AdapterKind::CodeProvider => Some(provider::query(tool, probe, roots, query)),
             AdapterKind::GitGrep => Some(grep::lexical(tool, probe, roots, query)),
             AdapterKind::Exec => Some(exec::query(tool, probe, roots, &exec_request)),
@@ -337,24 +403,83 @@ pub fn answer_code(
     })
 }
 
-/// Route a request to `exec` tools (project capabilities of `kb run`, or a built-in request
-/// an exec tool answers), with the same fallback rules as [`answer_code`].
+/// What `kb run` got: the command that answered, or the one whose failure is the answer.
+pub struct Answered {
+    pub execution: exec::Execution,
+    /// The hand-overs of the other tools of the route.
+    pub notes: Vec<String>,
+}
+
+/// Run a project capability (`kb run`) through its route: the first tool whose command
+/// answers wins. A command that fails or finds nothing hands over to the next tool. When
+/// none answers, a command that succeeded without finding what was asked counts before one
+/// that failed, and one that still has something to show before the others.
+/// When all that ran failed, the first failure with its output is the result, so that the
+/// command need not run again to see what went wrong. `TOOL_UNAVAILABLE` is left for a
+/// route of which no command ran to an end.
 pub fn answer_exec(
     registry: &Registry,
     roots: &Roots,
     request: &exec::ExecRequest,
     forced: Option<&str>,
-) -> Result<Outcome> {
-    let route = route_for(registry, &request.capability, forced)?;
-    run_route(
-        route,
-        roots,
-        &request.capability,
-        &request.subject,
-        |tool, probe| {
-            (tool.adapter == AdapterKind::Exec).then(|| exec::query(tool, probe, roots, request))
-        },
-    )
+    cache_dir: &Path,
+) -> Result<Answered> {
+    let mut notes: Vec<(&str, String)> = Vec::new();
+    let mut failed: Option<exec::Execution> = None;
+    let mut empty: Option<exec::Execution> = None;
+    for tool in route_for(registry, &request.capability, forced)? {
+        if tool.adapter != AdapterKind::Exec {
+            continue;
+        }
+        let probe = probe(tool, roots, true);
+        if !probe.available {
+            let reason = probe.reason.unwrap_or_default();
+            notes.push((&tool.id, format!("{} skipped: {reason}", tool.id)));
+            continue;
+        }
+        let execution = match exec::execute(tool, &probe, roots, request, cache_dir) {
+            Ok(execution) => execution,
+            Err(e) => {
+                notes.push((&tool.id, format!("{} failed: {}", tool.id, e.message)));
+                continue;
+            }
+        };
+        if execution.outcome.found {
+            let notes = notes.into_iter().map(|(_, note)| note).collect();
+            return Ok(Answered { execution, notes });
+        }
+        let note = if execution.accepted.is_none() {
+            format!("{} failed: {}", tool.id, execution.reason())
+        } else if request.subject.is_empty() {
+            format!("{} returned nothing", tool.id)
+        } else {
+            format!("{} did not find `{}`", tool.id, request.subject)
+        };
+        notes.push((&tool.id, note));
+        let first = if execution.accepted.is_none() {
+            &mut failed
+        } else {
+            &mut empty
+        };
+        let shows = |of: &exec::Execution| !of.outcome.items.is_empty();
+        if first
+            .as_ref()
+            .is_none_or(|first| !shows(first) && shows(&execution))
+        {
+            *first = Some(execution);
+        }
+    }
+    let attempts = |without: Option<&str>| {
+        let others = notes.iter().filter(|(id, _)| Some(*id) != without);
+        others.map(|(_, note)| note.clone()).collect::<Vec<_>>()
+    };
+    let Some(execution) = empty.or(failed) else {
+        return Err(unavailable(&request.capability, attempts(None)));
+    };
+    // The answer itself says that a command failed, or succeeded without output.
+    let own = execution.accepted.is_none() || execution.is_silent_success();
+    let notes = attempts(own.then_some(execution.tool.id.as_str()));
+    Ok(Answered { execution, notes })
 }
 
 /// Try `route` in order: skip unavailable tools, return the first outcome that found what
@@ -370,7 +495,8 @@ fn run_route(
     let mut notes = Vec::new();
     let mut outcomes: Vec<Outcome> = Vec::new();
     for tool in route {
-        let probe = probe(tool, roots, true);
+        // The response of a code provider names its version.
+        let probe = probe(tool, roots, tool.adapter != AdapterKind::CodeProvider);
         if !probe.available {
             notes.push(format!(
                 "{} skipped: {}",
@@ -480,12 +606,8 @@ pub fn run_with_env(
     timeout: u64,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<crate::process::Captured> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(&roots.code);
-    tool_env(&mut cmd);
-    cmd.envs(env);
     capture(
-        &mut cmd,
+        &mut tool_command(program, args, roots, env),
         &[],
         Limits {
             timeout: Duration::from_secs(timeout),
@@ -493,6 +615,57 @@ pub fn run_with_env(
             stderr: 1024 * 1024,
         },
     )
+}
+
+fn tool_command(
+    program: &Path,
+    args: &[String],
+    roots: &Roots,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(&roots.code);
+    tool_env(&mut cmd);
+    cmd.envs(env);
+    cmd
+}
+
+/// Bytes of each output stream of a project command that kb keeps in memory.
+pub const KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Run a command of the project in the code root for `kb run` and `kb check`, and keep its
+/// evidence (see [`record`]). When kb itself is told to stop there is no answer to give:
+/// the command has been ended, and the process exits as a shell reports the signal.
+pub fn run_recorded(
+    program: &Path,
+    args: &[String],
+    roots: &Roots,
+    timeout: u64,
+    env: &std::collections::BTreeMap<String, String>,
+    log: RunLog,
+) -> Result<Recorded> {
+    let recorded = record(
+        &mut tool_command(program, args, roots, env),
+        RecordLimits {
+            timeout: Duration::from_secs(timeout),
+            kept: KEPT_BYTES,
+        },
+        log,
+    )?;
+    if let End::Interrupted(signal) = recorded.end {
+        let output = recorded.log.path().map_or(String::new(), |path| {
+            format!("; its output until then is in {}", path.display())
+        });
+        // Whoever read stderr may be gone.
+        let _ = writeln!(
+            std::io::stderr(),
+            "kb: `{}` {}{output}",
+            program.display(),
+            recorded.end.describe(timeout)
+        );
+        std::process::exit(128 + signal);
+    }
+    Ok(recorded)
 }
 
 /// `path` relative to the code root when it lies inside it.

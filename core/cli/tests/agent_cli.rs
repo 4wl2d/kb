@@ -30,7 +30,7 @@ case "$1" in
 esac
 "#;
 
-const STATUS_OK: &str = r#"{"initialized": true, "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "index": {"state": "complete", "pendingRefs": 0}}"#;
+const STATUS_OK: &str = r#"{"initialized": true, "version": "1.6.2", "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "index": {"state": "complete", "pendingRefs": 0}}"#;
 
 const QUERY: &str = r#"[
   {"node": {"name": "refreshAll", "kind": "function", "filePath": "app/src/auth/Other.kt", "startLine": 1, "endLine": 2}},
@@ -575,6 +575,7 @@ fn check_runs_matching_commands_without_a_shell_and_plan_runs_nothing() {
     assert!(details[0].starts_with("failed (exit 1)"), "{details:?}");
     assert!(details.contains(&"lint: BAD found"), "{details:?}");
 
+    write(&w.host.join("README.md"), "synthetic\n");
     let o = w.kb(&["check", "README.md"]);
     assert_eq!(code(&o), 0);
     assert!(stdout(&o).contains("no command check"));
@@ -809,6 +810,43 @@ fn compact_doc_leads_with_a_read_route_for_an_existing_document() {
 }
 
 #[test]
+fn doc_says_what_is_missing_and_suggests_the_whole_definition() {
+    let long = QUERY.replace("\"endLine\": 4", "\"endLine\": 40");
+    let w = World::new(TOOLS);
+    write(&w.kb.join("fake/query.json"), &long);
+    let doc = |subject: &str, more: &[&str]| {
+        let args = ["--offline", "--snapshot", "working-tree", "doc", subject];
+        let out = w.kb(&[&args, more].concat());
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        stdout(&out)
+    };
+    let text = doc("refresh", &[]);
+    let read = "next: kb read app/src/auth/TokenRefresher.kt 1 40";
+    assert!(text.contains(read), "{text}");
+
+    // A path that is not there still names the records of its scope.
+    let absent = "does not exist in this checkout; records are matched by scope only";
+    for path in ["app/src/auth/Gone.kt", "mobile:app/src/auth/Gone.kt"] {
+        let text = doc(path, &[]);
+        assert!(text.contains(absent), "{text}");
+        assert!(text.contains("acme.feature.login"), "{text}");
+        assert!(doc(path, &["--json"]).contains(absent));
+    }
+    for path in ["app/src/auth", "backend:src/api/Gone.kt"] {
+        let text = doc(path, &[]);
+        assert!(!text.contains("does not exist"), "{path}: {text}");
+    }
+
+    let empty = "note: this KB has no knowledge records; use kb find, kb read and kb sym";
+    assert!(!text.contains(empty), "{text}");
+    fs::remove_dir_all(w.kb.join("project/knowledge")).unwrap();
+    for subject in ["refresh", "app/src/auth/Login.kt", "app/src/auth/Gone.kt"] {
+        let text = doc(subject, &[]);
+        assert_eq!(text.matches(empty).count(), 1, "{subject}: {text}");
+    }
+}
+
+#[test]
 fn tools_reports_routes_and_availability() {
     let w = World::new(&TOOLS.replace("{kb}/fake/lint", "{kb}/fake/missing-lint"));
     let o = w.kb(&["--json", "tools"]);
@@ -822,10 +860,27 @@ fn tools_reports_routes_and_availability() {
             .unwrap_or_default()
             .to_string()
     };
-    assert!(detail("route", "sym").starts_with("codegraph (route: codegraph → git-grep)"));
-    assert!(detail("tool", "codegraph").contains("index as is, complete · available"));
+    // The route names the tool that will answer: without an index that is the next one.
+    assert_eq!(
+        detail("route", "sym"),
+        "git-grep (route: codegraph → git-grep; codegraph: no index)"
+    );
+    assert!(detail("tool", "codegraph").ends_with(" · no index · available"));
     assert!(detail("tool", "lint").contains("unavailable"));
-    assert!(!w.calls().contains("sync"), "kb tools never syncs an index");
+    let notes = v["result"]["notes"].to_string();
+    assert!(
+        notes.contains("codegraph: create the index with `codegraph init --yes "),
+        "{notes}"
+    );
+
+    write(&w.host.join(".codegraph/codegraph.db"), "synthetic");
+    let text = stdout(&w.kb(&["tools"]));
+    assert!(
+        text.contains("route  sym  codegraph (route: codegraph → git-grep)\n"),
+        "{text}"
+    );
+    assert!(text.contains(" · index present · available\n"), "{text}");
+    assert_eq!(w.calls(), "", "kb tools does not start CodeGraph");
 }
 
 #[test]
@@ -1494,6 +1549,255 @@ fn a_glob_that_names_a_directory_is_searched_below_it() {
 }
 
 #[test]
+fn find_takes_paths_and_directories_as_they_are_written() {
+    let w = World::new(TOOLS);
+    write(&w.host.join("README.md"), "beacon\n");
+    write(&w.host.join("docs/README.md"), "beacon\n");
+    write(&w.host.join("docs/guide/a.md"), "beacon\n");
+    write(&w.host.join("docs/guide/a.kt"), "beacon\n");
+    let paths = |args: &[&str]| -> Vec<String> {
+        let o = w.kb(&[&["--json", "find", "beacon"], args].concat());
+        assert!([0, 16].contains(&code(&o)), "{args:?}: {}", stderr(&o));
+        items(&json(&o))
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let guide = ["docs/guide/a.kt", "docs/guide/a.md"];
+    let absolute = w.host.join("docs/guide");
+    for args in [
+        &["docs/guide"][..],
+        &["./docs/guide/"],
+        &["--glob", "docs/guide"],
+        &["--glob", "./docs/guide/"],
+        &["-g", "docs/guide/**"],
+        &["--glob", "guide"],
+        &[absolute.to_str().unwrap()],
+    ] {
+        assert_eq!(paths(args), guide, "{args:?}");
+    }
+    // A path that is a file means that file, not every file of its name.
+    assert_eq!(paths(&["README.md"]), ["README.md"]);
+    assert_eq!(paths(&["README.md", "docs/guide"]).len(), 3);
+    assert_eq!(paths(&["."]).len(), 4);
+    assert_eq!(paths(&["docs", "--glob", "*.kt"]), ["docs/guide/a.kt"]);
+    assert_eq!(paths(&["--glob", "!docs"]), ["README.md"]);
+    // A path that is the end of a longer one.
+    let v = json(&w.kb(&["--json", "find", "beacon", "guide/a.kt"]));
+    assert_eq!(items(&v)[0]["path"], "docs/guide/a.kt");
+    assert_eq!(
+        v["result"]["notes"][0],
+        "the glob(s) select no file as written; searched at any depth"
+    );
+    let o = w.kb(&["--json", "find", "beacon", "docs", "--glob", "guide/*.kt"]);
+    assert_eq!(json(&o)["error"]["code"], "INVALID_INPUT");
+    let o = w.kb(&["--json", "find", "beacon", "--glob", "../docs"]);
+    assert_eq!(json(&o)["error"]["code"], "INVALID_INPUT");
+}
+
+#[test]
+fn a_path_means_the_file_or_directory_of_that_name_and_nothing_else() {
+    let w = World::new(TOOLS);
+    for path in [
+        "app/[id]/page.tsx",
+        "app/i/page.tsx",
+        "src/a.rs",
+        "lib/src/b.rs",
+        "top.txt",
+    ] {
+        write(&w.host.join(path), "beacon\n");
+    }
+    let answer = |args: &[&str]| json(&w.kb(&[&["--json", "find", "beacon"], args].concat()));
+    let paths = |args: &[&str]| -> Vec<String> {
+        items(&answer(args))
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Characters of a glob in the name of an existing file are part of the name.
+    assert_eq!(paths(&["app/[id]/page.tsx"]), ["app/[id]/page.tsx"]);
+    assert_eq!(paths(&["app/[id]"]), ["app/[id]/page.tsx"]);
+    assert_eq!(
+        paths(&["app/[id]", "--glob", "*.tsx"]),
+        ["app/[id]/page.tsx"]
+    );
+    // As a glob beside an existing path, and as the path beside a glob.
+    assert_eq!(paths(&["app/*/page.tsx", "app/[id]"]).len(), 2);
+    // A directory is that one, not each of its name; a --glob selects them all.
+    assert_eq!(paths(&["src"]), ["src/a.rs"]);
+    assert_eq!(paths(&["--glob", "src"]), ["lib/src/b.rs", "src/a.rs"]);
+    // The checkout named through a link.
+    #[cfg(unix)]
+    {
+        let link = w.sb.path().join("link");
+        std::os::unix::fs::symlink(&w.host, &link).unwrap();
+        assert_eq!(paths(&[link.join("src").to_str().unwrap()]), ["src/a.rs"]);
+        assert_eq!(paths(&[link.to_str().unwrap()]).len(), 5);
+        // A link in the checkout is not followed out of it.
+        write(&w.sb.path().join("outside/x.txt"), "beacon\n");
+        std::os::unix::fs::symlink(w.sb.path().join("outside"), w.host.join("out")).unwrap();
+        assert!(paths(&["out"]).is_empty());
+        assert!(paths(&["out/x.txt"]).is_empty());
+    }
+    assert!(paths(&[".git"]).is_empty());
+    // Of several, one that names nothing is reported.
+    let v = answer(&["top.txt", "src/typo.rs"]);
+    assert_eq!(items(&v)[0]["path"], "top.txt");
+    assert_eq!(
+        v["result"]["notes"][0],
+        "not searched, no such file or directory: src/typo.rs"
+    );
+}
+
+#[test]
+fn a_declaration_below_many_uses_leads_the_answer() {
+    let w = World::new(TOOLS);
+    let uses = "    beacon();\n".repeat(60);
+    write(
+        &w.host.join("src/long.rs"),
+        &format!("fn main() {{\n{uses}}}\nfn beacon() {{}}\n"),
+    );
+    for i in 0..12 {
+        write(&w.host.join(format!("src/f{i:02}.rs")), "beacon();\n");
+    }
+    let v = json(&w.kb(&["--json", "find", "beacon"]));
+    assert_eq!(items(&v)[0]["path"], "src/long.rs");
+    assert_eq!(items(&v)[0]["line"], 63);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+}
+
+const FAKE_RG: &str = r#"#!/bin/sh
+case "$*" in
+    *--version*) echo "ripgrep 16.0.0"; exit 0 ;;
+    *"--max-columns 4000"*wide*) head -c 17000000 /dev/zero | tr '\0' 'x'; exit 0 ;;
+    *wide*) printf './wide.json\0001:wide\n'; exit 0 ;;
+    # A second run, over the files with more matches than were read, fails.
+    *"--max-count 1001"*) echo "rg: gone" >&2; exit 2 ;;
+    *unread*) printf 'rg: ./z: denied\nrg: ./b: denied\n' >&2; printf './a.txt\0001:unread\n'; exit 2 ;;
+esac
+i=1
+while [ $i -le 21 ]; do printf './many.txt\000%s:beacon\n' $i; i=$((i + 1)); done
+"#;
+
+#[test]
+fn ripgrep_answers_survive_long_lines_and_a_failed_second_run() {
+    let w = World::new(
+        "schema = 1\n[[tool]]\nid = \"rg\"\nadapter = \"ripgrep\"\nprogram = \"{kb}/fake/rg\"\n[routes]\nfind = [\"rg\"]\n",
+    );
+    executable(&w.kb.join("fake/rg"), FAKE_RG);
+    let find = |text: &str| {
+        let o = w.kb(&["--json", "find", text, "--lines", "100"]);
+        assert_eq!(code(&o), 0, "{}", stdout(&o));
+        json(&o)
+    };
+    // More output than is taken in: the lines are asked for again, cut shorter.
+    assert_eq!(items(&find("wide"))[0]["path"], "wide.json");
+    // What the first run found stays when the second finds nothing.
+    let v = find("beacon");
+    assert_eq!(items(&v).len(), 20);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+    // The unreadable path that is named does not depend on the order of the messages.
+    assert_eq!(
+        find("unread")["result"]["notes"][0],
+        "ripgrep could not read 2 path(s), such as rg: ./b: denied"
+    );
+}
+
+#[test]
+fn find_counts_the_matches_a_file_has_beyond_the_first_twenty() {
+    let w = World::new(TOOLS);
+    write(
+        &w.host.join("src/many.txt"),
+        &(1..=43)
+            .map(|i| format!("beacon {i}\n"))
+            .collect::<String>(),
+    );
+    // The answer has room for more than twenty: the file is counted in full.
+    let v = json(&w.kb(&["--json", "find", "beacon", "--lines", "100"]));
+    assert_eq!(items(&v).len(), 43);
+    assert_eq!(v["result"]["total"], 43);
+    assert!(v["result"].get("total_is_minimum").is_none(), "{v:#}");
+    let text = stdout(&w.kb(&["find", "beacon"]));
+    assert!(text.contains("-- 28 of 43 (truncated"), "{text}");
+    // It has no room for more: twenty matches of a file are counted, and the total says so.
+    for i in 0..15 {
+        write(&w.host.join(format!("src/f{i:02}.txt")), "beacon\n");
+    }
+    let v = json(&w.kb(&["--json", "find", "beacon", "--lines", "10"]));
+    assert_eq!(v["result"]["total"], 35);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+    assert_eq!(
+        v["result"]["notes"][0],
+        "at least 35 match(es) in 16 file(s): 20 were counted in each of 1 file(s) that hold more"
+    );
+    let text = stdout(&w.kb(&["find", "beacon", "--lines", "10"]));
+    assert!(text.contains(" of 35+ (truncated"), "{text}");
+}
+
+#[test]
+fn find_shows_the_requested_context_and_the_matched_part_of_a_long_line() {
+    let w = World::new(TOOLS);
+    let mut lines: Vec<String> = (1..=40).map(|i| format!("row {i}")).collect();
+    for at in [4, 14, 24, 34, 39] {
+        lines[at] = format!("beacon {at}");
+    }
+    write(&w.host.join("src/rows.txt"), &lines.join("\n"));
+    let excerpts = |args: &[&str]| {
+        let v = json(&w.kb(&[&["--json", "find", "beacon"], args].concat()));
+        v["result"]["excerpts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    // Five matches are a list; asked for, the lines around each come with them.
+    assert!(excerpts(&[]).is_empty());
+    let shown = excerpts(&["-C", "1"]);
+    assert_eq!(shown.len(), 5);
+    assert_eq!(shown[0]["first_line"], 4);
+    assert_eq!(shown[0]["lines"].as_array().unwrap().len(), 3);
+    // None at all, when only the matching lines are wanted.
+    assert!(excerpts(&["--regex", "--context", "0"]).is_empty());
+    let single = |context: &[&str]| {
+        let v = json(&w.kb(&[&["--json", "find", "beacon 14"], context].concat()));
+        v["result"].get("excerpts").is_some()
+    };
+    assert!(single(&[]));
+    assert!(!single(&["--context", "0"]));
+
+    write(
+        &w.host.join("docs/long.md"),
+        &format!(
+            "{}the lighthouse keeper{}\n",
+            "word ".repeat(200),
+            " more".repeat(300)
+        ),
+    );
+    let text = stdout(&w.kb(&["find", "Lighthouse", "-i", "--context", "0"]));
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("the lighthouse keeper"),
+        "{text}"
+    );
+    assert_eq!(code(&w.kb(&["find", "Lighthouse"])), 16);
+}
+
+#[test]
+fn an_invalid_regular_expression_is_the_requests_error() {
+    let w = World::new(TOOLS);
+    let o = w.kb(&["--json", "find", "--regex", "beacon("]);
+    assert_eq!(code(&o), 64);
+    let error = &json(&o)["error"];
+    assert_eq!(error["code"], "INVALID_INPUT");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("\"beacon(\" is not a valid regular expression: "),
+        "{message}"
+    );
+}
+
+#[test]
 fn doc_lists_the_records_that_cite_a_document_outside_their_scope() {
     let w = World::new(TOOLS);
     // The policy is scoped to the auth module; the guide it was written from is under docs/.
@@ -1986,6 +2290,31 @@ fn callers_and_sym_of_a_member_of_an_undeclared_type_do_not_send_the_agent_on() 
         json(&o)["error"]["message"],
         "`RemoteCommand.Vanish` does not occur in this checkout"
     );
+
+    // Of a file with very many uses of the member only the first are read for its own
+    // name: the use asked for, below them, is found all the same, and nothing else counts.
+    let mut uses = "fun f() = LocalCommand.Halt\n".repeat(300);
+    write(&w.host.join("app/src/auth/Many.kt"), &uses);
+    let absent = json(&w.kb(&["--json", "callers", "RemoteCommand.Halt"]));
+    assert_eq!(
+        absent["error"]["message"],
+        "no line writes `RemoteCommand.Halt`"
+    );
+    assert_eq!(absent["result"]["total"], 0);
+    assert_eq!(absent["result"]["total_is_minimum"], Value::Null);
+    let affected = json(&w.kb(&["--json", "impact", "Halt", "--tool", "git-grep"]));
+    let many = items(&affected)
+        .iter()
+        .find(|i| i["path"] == "app/src/auth/Many.kt");
+    assert_eq!(many.unwrap()["detail"], "200+ reference(s) to `Halt`");
+    uses += "fun g() = RemoteCommand.Halt\n";
+    write(&w.host.join("app/src/auth/Many.kt"), &uses);
+    let o = w.kb(&["--json", "callers", "RemoteCommand.Halt"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let found = json(&o);
+    assert_eq!(items(&found).len(), 1, "{found:#}");
+    assert_eq!(items(&found)[0]["line"], 301);
+    assert_eq!(found["result"]["total_is_minimum"], Value::Null);
 
     // A type that is declared here keeps the ordinary lexical answer.
     let o = w.kb(&["--json", "sym", "LocalCommand.Begin"]);

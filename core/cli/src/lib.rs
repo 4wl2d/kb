@@ -35,6 +35,7 @@ pub mod process;
 pub mod propose;
 pub mod provenance;
 pub mod receipts;
+pub mod runlog;
 pub mod schema_export;
 pub mod scope;
 pub mod snapshot;

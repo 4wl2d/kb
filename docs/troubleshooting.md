@@ -24,6 +24,7 @@ scope: each of those changes what the answer means, so say so when you do it.
 | `ENGINE_DIVERGED` (43) | [engine divergence](#engine_diverged) |
 | `IMPACT_UNACKNOWLEDGED` (44) | [impact](#impact_unacknowledged) |
 | `CHECKS_FAILED` (46) | [checks](#checks_failed) |
+| `COMMAND_FAILED` (47), a `kb run` exit above 128 | [project commands](#command_failed) |
 | `TOOL_UNAVAILABLE` (65), an invalid `tools.toml` (`CONFIG_INVALID` (11), `TOOLS_INVALID`) | [tools](#tool_unavailable-and-toolstoml) |
 | the host commit-msg hook rejects commits or never runs | [commit-msg hook](#commit-msg-hook) |
 | `UNSUPPORTED_SCHEMA_VERSION` (13), `MIGRATION_FAILED` (52) | [schema versions](#unsupported_schema_version-and-migration_failed) |
@@ -125,12 +126,14 @@ Two different causes share this code; `details` tells them apart.
 `{field, snapshot, runtime}`):
 
 * **Cause**: the selected revision's `core/release.toml` has a different `engine_version`,
-  `document_schema`, `index_schema` or `protocol` than the running runtime.
+  `document_schema`, `index_schema` or `protocol` than the running runtime. In a KB checkout
+  without engine sources a different `engine_version` alone is no mismatch.
 * **Fix**: update the KB checkout to that revision through review, then bootstrap its engine
   explicitly (`kb engine bootstrap` or `kb engine install ...`), or select
   `--snapshot pinned`. `kb doctor` reports this ahead of time as the `snapshot-engine`
   check (`fail` when the revision `--snapshot auto` selects needs another engine, `warn` for
-  the other of approved tip and host pin).
+  the other of approved tip and host pin). For a KB checkout without engine sources update
+  the installed kb instead (`kb self update`).
 
 ## SNAPSHOT_NOT_FOUND
 
@@ -215,7 +218,7 @@ is `INVALID_INPUT` (64) and fetches nothing.
 |---|---|---|
 | `git` | Git version against `min_git` | install a newer Git |
 | `kb-root` | KB root and `core/release.toml` versions | — |
-| `runtime` | the runtime `kb` selected (`BUILD-INFO`) | run through `kb`, not a copied binary |
+| `runtime` | the runtime `kb` selected (`BUILD-INFO`), or that the installed `kb` serves a checkout without engine sources | run through `kb`, not a copied binary; `warn`: only part of the engine sources is there |
 | `profile` | the profile config (`fail` before `init`) | [initialize](#project_not_initialized) or fix `project/project.toml` |
 | `knowledge` | working-tree validation counts | `kb validate` |
 | `source` | the remote and the approved tip: `approved tip <rev>` when this run fetched it (`--online`), else `last known approved tip <rev>`; local `HEAD` ahead/behind | add the remote; `kb sync` when the tip was never fetched |
@@ -225,9 +228,9 @@ is `INVALID_INPUT` (64) and fetches nothing.
 | `snapshot-engine` | `core/release.toml` of the approved tip and of the host pin, read from the mirror, against this engine | `fail`: the revision `--snapshot auto` selects needs another engine, so every reading command returns `UPDATE_REQUIRED` ([fix](#update_required)); `warn`: only the other revision does; `skip`: no tip or pin is known yet (`kb sync`) |
 | `index` | cache statistics and `PRAGMA quick_check` | `warn` after a rebuild or recovery; `fail`: `kb index --rebuild` |
 | `tools` | the tool registry (`<profile>/tools.toml` or the built-in defaults) and which tool would answer each routed request here | `fail`: the registry is invalid or nothing available answers a request; `warn`: symbol requests answer only lexically (git grep) or a check program is missing ([tools](#tool_unavailable-and-toolstoml)) |
-| `code-index` | the live CodeGraph index of the code root, when a routed `codegraph` tool is available | `warn`: no index (`codegraph init --yes <root>`) or an incomplete one (`codegraph index <root>`); `skip`: no routed codegraph tool is available |
-| `skill`, `bundle` | installed skill protocol in the host; generated bundle drift | [DRIFT_DETECTED](#drift_detected) |
-| `engine` | engine-owned paths against the recorded upstream base | [ENGINE_DIVERGED](#engine_diverged) |
+| `code-index` | the live CodeGraph index of the code root, when a routed `codegraph` tool is available | `warn`: no index for exactly this root (`codegraph init --yes <root>`) or an incomplete one (`codegraph index <root>`), or the project capability that runs that command (`kb run <capability>`); `skip`: no routed codegraph tool is available |
+| `skill`, `bundle` | installed skill protocol in the host; generated bundle drift | [DRIFT_DETECTED](#drift_detected); `bundle` is `skip` in a checkout without engine sources and `core/skills` |
+| `engine` | engine-owned paths against the recorded upstream base | [ENGINE_DIVERGED](#engine_diverged); `skip` in a checkout without engine sources |
 
 ## ROUTING_TESTS_FAILED
 
@@ -288,7 +291,8 @@ nothing is written:
 
 * **Symptom**: `update divergence` exits 43: `N engine-owned path(s) diverge from upstream <rev>`, `details.diverged[]` = `{path, status}`; `doctor` shows `engine` as a warning.
 * **Cause**: a path listed in `core/release.toml` `engine_paths` differs (committed or not)
-  from the upstream base recorded in `project/upstream.toml` `revision`.
+  from the upstream base recorded in `project/upstream.toml` `revision`. In a checkout
+  without engine sources a missing file is no difference (`absent` counts them).
 * **Fix**: revert the change and make it upstream, then take it with `kb update prepare`; or,
   for an intentional downstream patch, declare it in `project/upstream.toml`:
 
@@ -330,16 +334,36 @@ nothing is written:
   failed check (a registry tool id, `knowledge` or `probes`).
 * **Cause**, one or more of:
   * a `command` tool whose `paths` match a changed file exited non-zero (`failed (exit N)`),
-    exceeded its deadline or output limit (`error: ...`), or its program is not an
+    was killed or exceeded its deadline (`error: ...`), or its program is not an
     executable file on this machine (`not run: ...`);
   * knowledge files of this profile changed and validating them found errors;
   * with `--base` in a host repository, a probe declared by a record failed (the same
     evaluation as `kb verify --diff <base>`).
-* **Fix**: read the `output` lines under the failed check (the last lines of its output),
+* **Fix**: read the `output` lines of the failed check (the lines that locate the problem
+  and the end); all of its output is in the file named by `full output of <check>:`. Then
   fix the code or the knowledge and run `kb check` again. `--plan` lists what would run
   without running anything. For knowledge errors run `kb validate`; for probes,
   `kb verify --diff <base>`. A missing program is installed by the user or removed from
   the registry through review. Never weaken a check or edit `tools.toml` to make it pass.
+
+`kb check <file>` exits 16 (`NOT_FOUND`) when a named file is neither in the work tree nor
+at `HEAD`; `details.missing[]` lists them. Names are relative to the current
+directory or to the root of the checkout.
+
+## COMMAND_FAILED
+
+* **Symptom**: `kb run <capability>` prints `output` lines and exits 47:
+  ``error[COMMAND_FAILED]: `unit-tests` exited 101``.
+* **Cause**: the command itself ran and ended with an exit code outside its `ok_exit`, was
+  killed by a signal, or exceeded its deadline. kb and the tool registry work.
+* **Fix**: the answer shows the lines that locate the failure and the end of the output;
+  `full output of <tool>: <path>` names the file with all of it, so the command need not
+  run again to be read. For a deadline, raise `timeout_seconds` of the tool through review.
+  A tool for which another exit code is a normal answer lists it in `ok_exit`.
+* **Exit 129, 130 or 143** without an answer: kb was told to stop (`SIGHUP`, `SIGINT`,
+  `SIGTERM`), or the process that started it disappeared (129), and it ended the command.
+  stderr names the log of the output until then. Use `nohup`, or `&` in a script, for
+  a command that has to outlive its shell.
 
 ## TOOL_UNAVAILABLE and tools.toml
 
@@ -353,7 +377,11 @@ nothing is written:
   unavailable tools gives the same error; `--tool <id>` limits the route to one tool.
 * **Not this error**: a tool that runs but does not find the symbol hands over to the next
   one, and when none finds it the command prints its best answer and exits 16 (`NOT_FOUND`).
-* **Fix**: run `kb tools` (each tool, its program, version and why it is unavailable) and
+* **`codegraph sync did not finish in N s`**: the index has more to catch up with than one
+  lookup, with its wait for the sync of a parallel one, may take. Run the command the message
+  names once, or raise the tool's `timeout_seconds`. `codegraph sync exited 1: ... could not acquire the file lock` means
+  another process kept the index busy for more than 20 seconds.
+* **Fix**: run `kb tools` (each tool, its version and why it is unavailable) and
   `kb doctor` (checks `tools` and `code-index`). Installing a tool or creating its index is
   the user's decision; kb never creates a tool index. For CodeGraph, create the index once
   per checkout with `codegraph init --yes <host root>` and keep `.codegraph/` out of Git
@@ -413,10 +441,17 @@ and exits with verify's code.
 
 * **Symptom** (exit 50, with a JSON envelope): `the running kb binary does not match the local engine manifest`, `details.mismatches[]` = `{field, manifest, runtime}`.
 * **Cause**: a runtime binary was started directly for a checkout whose engine it is not (engine
-  selection never does that), or a kbw-era runtime built from other sources.
+  selection never does that), or a kbw-era runtime built from other sources. In a KB checkout
+  without engine sources: the installed `kb` has other contract versions than its
+  `core/release.toml`. In a checkout with only part of them: the installed `kb` is another
+  engine version, and no runtime can be built for the checkout.
 * **Fix**: run plain `kb`, which selects the engine built from the checkout's own engine
   sources; `kb engine info` shows which runtime serves it. If that runtime is missing, `kb`
-  says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)).
+  says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)). For a checkout without
+  engine sources update kb (`kb self update`) when it is the older one, else update
+  `core/release.toml`, `core/templates` and `core/skills` together through review. Restore
+  partial engine sources from the upstream revision, or remove them all (`core/cli`,
+  `core/providers`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`).
 
 ## UPDATE_CONFLICT and UPDATE_FAILED
 
@@ -427,6 +462,12 @@ and exits with verify's code.
   carries `branch`, `worktree` (under `.cache/update/`), the failing `step`, `command`,
   `exit_code` and the tail of the `output` (for conflicts: `conflicts` and `next_steps`).
   The worktree is kept for inspection and the main checkout is not modified.
+* A conflict in `project/README.md` alone, the placeholder `kb init` replaced, does not stop
+  either command: your version is kept and listed as `resolved`.
+* A downstream without engine sources gets a conflict for every engine file it removed and
+  the upstream changed: remove them again
+  ([downstream.md](downstream.md#2-create-the-downstream)). New files in engine
+  directories it removed are left out and listed as `left_out`.
 * **Fix**: resolve in the worktree (kb never resolves semantic conflicts), commit, run
   `kb migrate --apply`, `kb integrate --generate --apply` and `kb validate` there,
   and set `revision`/`ref` in `project/upstream.toml`; or discard the attempt:
@@ -462,8 +503,21 @@ the source of truth.
 `kb engine info` shows the installed `kb` (version, target, path), the runtime store, the
 checkout it found (and how: `--root`, `KB_ROOT`, the checkout itself or a `.kb` mount), the
 checkout's engine fingerprint and which runtime serves it (`this-binary`, `store`, `legacy`
-for one the retired `kbw` built, or `missing`). These errors are ordinary protocol errors:
+for one the retired `kbw` built, or `missing`). For a checkout without engine sources there
+is no fingerprint: the status is `this-binary` or `incompatible`, and `engine bootstrap`,
+`install` and `fingerprint` answer `CONFIG_INVALID` because there is nothing to build or
+install. These errors are ordinary protocol errors:
 an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
+
+### No KB in a linked work tree
+
+* **Symptom** (exit 11, `CONFIG_INVALID`): `the linked work tree <dir> has no KB checkout of its own; the one of the enclosing checkout, <kb>, is not used for it`.
+* **Cause**: `git worktree add` created the work tree inside another checkout and its `.kb` is
+  empty (submodules are not checked out in a new work tree) or missing. The same holds in a
+  submodule or clone inside that work tree. Older versions of `kb` silently read the
+  enclosing checkout's KB, which may be another revision than this work tree pins.
+* **Fix**: `git -C <dir> submodule update --init -- .kb`, or choose the KB explicitly with
+  `--root <kb>` or `KB_ROOT`; the pin is then still read from this work tree's `HEAD`.
 
 ### RUNTIME_NOT_BOOTSTRAPPED
 
@@ -488,9 +542,11 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
 * **Symptom** (exit 56): `rustc <x> is not the pinned toolchain 1.98.1 (core/release.toml rust_toolchain) ...`
 * **Cause**: the `rustc` selected in the KB root is not `rust_toolchain` from
-  `core/release.toml` (which equals `rust-toolchain.toml`).
-* **Fix**: install the pinned toolchain (rustup reads `rust-toolchain.toml` automatically), or
-  install a release runtime instead. `KB_ALLOW_TOOLCHAIN_MISMATCH=1` builds anyway and prints
+  `core/release.toml` (which equals `rust-toolchain.toml`), and rustup, if it is there, does
+  not have that release installed. (Another `rustc` in front of rustup's on PATH is fine as
+  long as rustup has the pinned one: kb then builds through `rustup run`.)
+* **Fix**: install the pinned toolchain (`rustup toolchain install <version>`; kb never
+  installs one), or install a release runtime instead. `KB_ALLOW_TOOLCHAIN_MISMATCH=1` builds anyway and prints
   `warning[TOOLCHAIN_MISMATCH]`; such a runtime is not the reproducible build.
 
 ### ARTIFACT_INVALID
@@ -521,6 +577,9 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 * `RUNTIME_INCOMPATIBLE` (50) naming a runtime "selected for engine fingerprint ...": the
   store holds a wrong binary under that fingerprint. Remove that runtime directory and run
   `kb engine bootstrap` or `kb engine install` again.
+* `RUNTIME_INCOMPATIBLE` (50) "stopped after 5 engine selections in a row": the runtime starts
+  `kb` again. Either it is a script and not an engine (replace it as above), or a script or
+  hook that an old engine runs calls `kb` in a loop.
 
 ### Installing and updating kb
 
@@ -606,7 +665,9 @@ runtimes live in the per-user store, see [runtime and installation](#runtime-and
 | `runtime/<fingerprint>/` (`kb`, `BUILD-INFO`) | runtimes the retired `kbw` built; still used for their fingerprint | then that fingerprint needs `kb engine bootstrap` or `kb engine install` (into the store) |
 | `git/<16 hex>.git` | isolated mirrors of the approved ref | the offline fallback is lost until the next online call |
 | `index/<profile>.sqlite` (+ `-wal`, `-shm`, `.lock`, `.corrupt-*`) | derived index | rebuilt on the next read |
+| `runs/<time>-<pid>-<n>-<tool>.log` | the full, unredacted output of `kb run` and `kb check` commands (on Unix readable only by you); about 30 are kept | harmless |
 | `wt-stat-<profile>.json` | working-tree stat cache | harmless |
+| `codegraph/<16 hex>.json` (+ `.lock`) | what the last complete CodeGraph sync of a code root saw | the next lookup syncs |
 | `update/<branch with / replaced>/` (e.g. `update/kb-update-v0.1.1/`) | `update prepare` worktrees | use `kb update abandon <branch> --apply` instead (a dry-run without `--apply`) |
 | `cargo-target/` | default Cargo target dir of source bootstraps (override with `KB_CARGO_TARGET_DIR`; a relative value is resolved against the current directory) | the next bootstrap rebuilds all dependencies |
 

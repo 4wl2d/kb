@@ -333,6 +333,27 @@ impl Index {
             .query_row([key], |r| r.get(0))?)
     }
 
+    /// The content digest stored for snapshot `key`, if any.
+    pub fn content_digest(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT json_extract(stats, '$.content_digest') FROM snapshots WHERE key = ?1",
+            )?
+            .query_row([key], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// Store the content digest of snapshot `key` next to its statistics, which ignore it.
+    pub fn store_content_digest(&self, key: &str, digest: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE snapshots SET stats = json_set(stats, '$.content_digest', ?2) WHERE key = ?1",
+            [key, digest],
+        )?;
+        Ok(())
+    }
+
     /// Read-only view of snapshot `key` (see [`IndexView`]). Fails with `INDEX_ERROR` when
     /// the snapshot is absent (never built, or garbage-collected since `ensure`).
     pub fn view(&self, key: &str) -> Result<IndexView<'_>> {

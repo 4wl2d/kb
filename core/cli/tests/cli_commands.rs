@@ -1105,10 +1105,10 @@ fn doctor_reports_healthy_and_uninitialized_setups() {
         &w.kb.join("project/upstream.toml"),
         &format!("schema = 1\nrevision = \"{}\"\n", w.c1),
     );
-    let o = w.kb(&["--json", "doctor"]);
-    assert_exit(&o, 0);
-    let v = json(&o);
     let check = |id: &str| {
+        let o = w.kb(&["--json", "doctor"]);
+        assert_exit(&o, 0);
+        let v = json(&o);
         v["result"]["checks"]
             .as_array()
             .unwrap()
@@ -1127,10 +1127,21 @@ fn doctor_reports_healthy_and_uninitialized_setups() {
         "{skill:#}"
     );
     assert_eq!(skill["details"]["state"], "outdated");
-    // This test KB has no canonical skill sources, so the bundle cannot be rendered.
+    // This test KB has neither engine nor canonical skill sources: nothing to compare.
+    for id in ["bundle", "engine"] {
+        let skipped = check(id);
+        assert_eq!(skipped["status"], "skip", "{skipped:#}");
+    }
+    // With engine sources a bundle that cannot be rendered is a finding, and so are engine
+    // files the recorded upstream does not have.
+    write(&w.kb.join("core/cli/Cargo.toml"), "# engine sources\n");
     assert_eq!(check("bundle")["status"], "warn");
     let engine = check("engine");
-    assert_eq!(engine["status"], "ok", "{engine:#}");
+    assert_eq!(engine["status"], "warn", "{engine:#}");
+    assert_eq!(
+        engine["details"]["diverged"][0]["path"],
+        "core/cli/Cargo.toml"
+    );
     assert_eq!(engine["details"]["revision"], w.c1.as_str());
 
     // An uninitialized KB fails the profile check (exit 40).
@@ -1418,6 +1429,8 @@ fn absolute_paths_through_a_symlinked_host_directory() {
 #[test]
 fn doctor_checks_snapshot_engines_source_and_pin_selection() {
     let w = World::new();
+    // A checkout with engine sources reads only snapshots of exactly its engine version.
+    write(&w.kb.join("core/cli/Cargo.toml"), "# engine sources\n");
     // The approved ref moves to a revision that needs another engine.
     let manifest = fs::read_to_string(w.kb.join("core/release.toml")).unwrap();
     let from = format!("engine_version = \"{}\"", kb::versions::ENGINE_VERSION);

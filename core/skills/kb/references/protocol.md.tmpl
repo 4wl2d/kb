@@ -39,8 +39,9 @@ inside a located span) holds up to 80 source lines and 32 KiB of what `sym`, `fi
 characters. Exit 16 `NOT_FOUND` still prints the answer and says what was covered (`sym`,
 and `callers` and `impact` without a text tool in their route: up to five `reference`
 items, one per file, for a name that is used while no line reads as its declaration;
-`find` and `read`: the number of files checked); 46 `CHECKS_FAILED` lists the failed
-checks with their last output lines; 65 `TOOL_UNAVAILABLE` lists the attempts in `details`.
+`find` and `read`: the number of files checked); 46 `CHECKS_FAILED` lists every check, then
+the output lines of the failed ones, and 47 `COMMAND_FAILED` those of a failed `run`, with
+the full output in the files of `meta.logs[]`; 65 `TOOL_UNAVAILABLE` lists the attempts in `details`.
 
 ## Envelope
 

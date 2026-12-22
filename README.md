@@ -156,7 +156,8 @@ held-out acceptance and release gates are tracked in [the upgrade record](docs/u
   repositories (mobile, backend, libraries, shared contracts).
 * Host repositories mount the downstream as a Git submodule (conventionally `.kb`) or use a
   separate checkout, and run the installed `kb`, which reads the checkout with the engine
-  built from the checkout's own engine sources.
+  built from the checkout's own engine sources (a checkout without them is read by the
+  installed `kb` itself).
 * Engine changes come from upstream through a reviewed `kb update`; project adaptation
   happens in `project/`. `kb update divergence` reports unintended engine edits. This
   README is itself engine-owned: in a downstream, the product's own README is
@@ -182,7 +183,7 @@ Details: [docs/downstream.md](docs/downstream.md) and [ADR 0001](docs/adr/0001-d
 | `core/release.toml` | bootstrap and compatibility manifest (versions, toolchain, engine-owned paths) |
 | `project/` | project-owned knowledge (created by `kb init` in a downstream) |
 | `docs/` | user guides, the [architecture](docs/architecture.md) contract, [ADRs](docs/adr/) and [prompts](docs/prompts/); index: [docs/README.md](docs/README.md) |
-| `.cache/` | Git mirror, SQLite index, engine fingerprint stamp, Cargo builds; git-ignored |
+| `.cache/` | Git mirror, SQLite index, engine fingerprint stamp, logs of project commands, Cargo builds; git-ignored |
 
 ## Quickstart from a clean checkout
 
@@ -336,7 +337,7 @@ are dry-runs unless given `--apply`.
 | `find` | Repository text search through route `find` (`--regex`, `--glob`), at most 20 matches per file; hidden files are searched, ignored files and `.git` are not | `kb find "refresh token"` |
 | `check` | Configured check commands for changed files, validation of changed knowledge, and with `--base` the declared probes; `--plan` runs nothing | `kb check --base origin/main` |
 | `run` | A project capability: any command-line tool connected as an `exec` entry of `tools.toml`, routed and answered like the built-in requests | `kb run affected-tests src/a.kt` |
-| `tools` | Routes, connected tools, versions, availability and the CodeGraph index state | `kb tools` |
+| `tools` | Routes, connected tools, versions, availability and whether the checkout has a CodeGraph index; `--brief` lists every project capability on a few lines | `kb tools --brief` |
 | `init` | Create schema-2 project/domain scaffolding, GitHub/GitLab KB CI and review templates, or the synthetic example; preserve existing files | `kb init --name "<Product>" --namespace <ns> --apply` |
 | `doctor` | Check environment, configuration, runtime, approved source, host binding and pin, engine compatibility of the approved tip and the pin, index, tool registry and routes, CodeGraph index, skill, bundle, engine divergence (`--online` also fetches; not with `--offline`) | `kb doctor --online` |
 | `validate` | Records, links, policies, registries and routing fixtures (`--strict`, `--base <rev>`, `--no-routing`, `--templates`) | `kb validate --base origin/main` |
@@ -361,7 +362,7 @@ are dry-runs unless given `--apply`.
 | `update abandon` | Show (dry-run) or, with `--apply`, remove a `kb-update/*` branch and its worktree; `--apply --force` also discards uncommitted files there | `kb update abandon kb-update/<ref> --apply` |
 | `schema` | Check (`--check`) or write (`--write`) the generated JSON Schemas | `kb schema --check` |
 | `version` | Engine and contract versions and the build fingerprint of the engine serving the checkout | `kb version` |
-| `engine info` | The installed `kb`, the runtime store, the checkout found, its engine fingerprint and which runtime serves it | `kb engine info` |
+| `engine info` | The installed `kb`, the runtime store, the checkout found, what pins its engine (fingerprint or manifest versions) and which runtime serves it | `kb engine info` |
 | `engine bootstrap` | Make sure a runtime serves the checkout, building its engine from source (pinned toolchain, `Cargo.lock`) when none does; prints the runtime directory | `kb engine bootstrap` |
 | `engine install` | Verify and activate a release archive of the checkout's engine: by default the release of its `engine_version` (digest from that release's `SHA256SUMS`), or `<archive-or-https-url> --sha256 <hex>` (or `--sha256-file <SHA256SUMS>`); checks entries, `BUILD-INFO` (version, target, fingerprint) and a smoke run | `kb engine install` |
 | `engine package` | Build the checkout's engine and write `kb-<version>-<target>.tar.gz` and its `.sha256` (`--target <triple>`) | `kb engine package dist` |
@@ -389,7 +390,7 @@ have stable symbolic codes and grouped exit codes:
 | 10–19 | project and configuration | `PROJECT_NOT_INITIALIZED` 10, `UNKNOWN_SCOPE` 15 |
 | 20–29 | freshness and snapshots | `FRESHNESS_UNVERIFIED` 20, `UPDATE_REQUIRED` 21, `SKILL_OUTDATED` 23 |
 | 30–39 | context | `CONTEXT_INCOMPLETE` 30 (full result printed), `CONTEXT_BUDGET_EXCEEDED` 31 |
-| 40–49 | checks | `VALIDATION_FAILED` 40, `ROUTING_TESTS_FAILED` 41, `DRIFT_DETECTED` 42, `IMPACT_UNACKNOWLEDGED` 44, `CHECKS_FAILED` 46 |
+| 40–49 | checks | `VALIDATION_FAILED` 40, `ROUTING_TESTS_FAILED` 41, `DRIFT_DETECTED` 42, `IMPACT_UNACKNOWLEDGED` 44, `CHECKS_FAILED` 46, `COMMAND_FAILED` 47 |
 | 50–59 | runtime and update | `RUNTIME_INCOMPATIBLE` 50, `UPDATE_CONFLICT` 51, `RUNTIME_NOT_BOOTSTRAPPED` 54, `BOOTSTRAP_FAILED` 55, `ARTIFACT_INVALID` 57 |
 | 60–69 | environment | `GIT_ERROR` 60, `INDEX_ERROR` 61, `UNSAFE_PATH` 63, `TOOL_UNAVAILABLE` 65, `DOWNLOAD_FAILED` 66 |
 

@@ -31,6 +31,7 @@ pub enum ErrorCode {
     ImpactUnacknowledged,
     Conflict,
     ChecksFailed,
+    CommandFailed,
     RuntimeIncompatible,
     UpdateConflict,
     MigrationFailed,
@@ -50,7 +51,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 37] = [
+    pub const ALL: [ErrorCode; 38] = [
         ErrorCode::Internal,
         ErrorCode::Usage,
         ErrorCode::ProjectNotInitialized,
@@ -72,6 +73,7 @@ impl ErrorCode {
         ErrorCode::ImpactUnacknowledged,
         ErrorCode::Conflict,
         ErrorCode::ChecksFailed,
+        ErrorCode::CommandFailed,
         ErrorCode::RuntimeIncompatible,
         ErrorCode::UpdateConflict,
         ErrorCode::MigrationFailed,
@@ -113,6 +115,7 @@ impl ErrorCode {
             ErrorCode::ImpactUnacknowledged => "IMPACT_UNACKNOWLEDGED",
             ErrorCode::Conflict => "CONFLICT",
             ErrorCode::ChecksFailed => "CHECKS_FAILED",
+            ErrorCode::CommandFailed => "COMMAND_FAILED",
             ErrorCode::RuntimeIncompatible => "RUNTIME_INCOMPATIBLE",
             ErrorCode::UpdateConflict => "UPDATE_CONFLICT",
             ErrorCode::MigrationFailed => "MIGRATION_FAILED",
@@ -160,6 +163,7 @@ impl ErrorCode {
             ErrorCode::ImpactUnacknowledged => 44,
             ErrorCode::Conflict => 45,
             ErrorCode::ChecksFailed => 46,
+            ErrorCode::CommandFailed => 47,
             ErrorCode::RuntimeIncompatible => 50,
             ErrorCode::UpdateConflict => 51,
             ErrorCode::MigrationFailed => 52,

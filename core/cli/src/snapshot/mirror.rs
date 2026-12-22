@@ -41,29 +41,36 @@ pub(crate) struct RemoteFetch<'a> {
 }
 
 impl Mirror {
-    /// Open the mirror `<cache_dir>/git/<id>.git`, creating it when missing. An unusable
-    /// directory at that path is moved aside and replaced by a fresh mirror.
+    /// Open the mirror `<cache_dir>/git/<id>.git`, creating it when missing. Whether Git can
+    /// use an existing one shows in the first command that needs it
+    /// ([`Mirror::replace_unusable`]), so the common case costs no process.
     pub fn open(cache_dir: &Path, id: &str) -> Result<Mirror> {
         let dir = cache_dir.join("git");
         fs::create_dir_all(&dir).map_err(|e| KbError::io(dir.display(), e))?;
         let path = dir.join(format!("{id}.git"));
         match fs::symlink_metadata(&path) {
-            Ok(md) if md.is_dir() && usable(&path) => return Ok(Mirror::at(path)),
+            Ok(md) if md.is_dir() => {}
             Ok(_) => {
-                let aside = dir.join(format!("{id}.git.unusable-{}", unique()));
-                fs::rename(&path, &aside).map_err(|e| KbError::io(path.display(), e))?;
+                set_aside(&path)?;
+                create(&path)?;
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => create(&path)?,
             Err(e) => return Err(KbError::io(path.display(), e)),
         }
-        create(&dir, &path, id)?;
-        Ok(Mirror::at(path))
+        Ok(Mirror {
+            git: Git::bare(path),
+        })
     }
 
-    fn at(path: PathBuf) -> Mirror {
-        Mirror {
-            git: Git::bare(path),
+    /// Called after a mirror command failed or found nothing: when Git cannot use the
+    /// directory at all, move it aside, put a fresh mirror in its place and return `true`.
+    pub fn replace_unusable(&self) -> Result<bool> {
+        if usable(&self.git.dir) {
+            return Ok(false);
         }
+        set_aside(&self.git.dir)?;
+        create(&self.git.dir)?;
+        Ok(true)
     }
 
     /// Read-only Git handle for the mirror.
@@ -116,18 +123,20 @@ impl Mirror {
         Ok(file)
     }
 
-    /// Fetch the approved ref from the remote into [`APPROVED_REF`].
+    /// Fetch the approved ref from the remote into [`APPROVED_REF`]; an unusable mirror is
+    /// replaced and the fetch repeated.
     pub fn fetch_approved(
         &self,
         url: &str,
         approved_ref: &str,
         allowed_protocols: &[String],
     ) -> Result<GitOutput> {
-        self.fetch(
-            url,
-            &format!("+{approved_ref}:{APPROVED_REF}"),
-            allowed_protocols,
-        )
+        let refspec = format!("+{approved_ref}:{APPROVED_REF}");
+        let out = self.fetch(url, &refspec, allowed_protocols)?;
+        if out.ok() || !self.replace_unusable()? {
+            return Ok(out);
+        }
+        self.fetch(url, &refspec, allowed_protocols)
     }
 
     /// The last fetched approved tip.
@@ -241,9 +250,24 @@ fn usable(path: &Path) -> bool {
         .is_ok_and(|o| o.ok() && o.stdout_str().trim() == "true")
 }
 
+/// `path` with `suffix` appended to its name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{name}{suffix}"))
+}
+
+/// Move an unusable mirror aside; another kb process may have done so already.
+fn set_aside(path: &Path) -> Result<()> {
+    match fs::rename(path, sibling(path, &format!(".unusable-{}", unique()))) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(KbError::io(path.display(), e)),
+        _ => Ok(()),
+    }
+}
+
 /// Initialize a mirror in a temporary sibling and move it into place atomically.
-fn create(dir: &Path, path: &Path, id: &str) -> Result<()> {
-    let tmp = dir.join(format!(".{id}.tmp-{}", unique()));
+fn create(path: &Path) -> Result<()> {
+    let dir = path.parent().unwrap_or(path);
+    let tmp = sibling(path, &format!(".tmp-{}", unique()));
     let tmp_str = tmp.to_str().ok_or_else(|| {
         KbError::new(
             ErrorCode::IoError,

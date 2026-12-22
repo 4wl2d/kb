@@ -32,11 +32,11 @@ describes.
 | `kb callers <symbol> [--file TEXT]` | the code that calls or references it, with the lines around a few call sites; when no line of the checkout reads as a declaration of the symbol or of its type, its textual uses and a note that says so | route `callers` |
 | `kb impact <symbol> [--depth 1..4] [--file TEXT]` | the code that depends on it, then the features, invariants and contracts of the affected files | route `impact` + knowledge |
 | `kb doc <path\|symbol>` | the source location, the ids and titles of the records that apply to or cite it, documentation anchors and `guidance` ids | knowledge (a symbol is located through route `sym` first) |
-| `kb read <path> [FIRST [LAST [[<path>] FIRST LAST]...]]` | numbered source lines with the full path (40 from FIRST by default, at most 80 per range), a continuation when the requested excerpt exceeds the window, and an end-of-file marker when it reaches the last line; several ranges in one call | host working tree |
-| `kb find "<text>" [--regex] [--glob GLOB]...` | matching lines, at most 20 per file; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. Bare Kotlin and Java identifier searches put code before imports and packages, and rotate through files within each group | route `find` |
+| `kb read <path> [FIRST [LAST]] [[<path>] FIRST LAST]... [--lines N]` | numbered source lines with the full path (40 from FIRST by default, at most 240 per call), a continuation when the requested excerpt exceeds that, and an end-of-file marker when it reaches the last line; several ranges in one call; locations as kb prints them (`<path>:12-40`) | host working tree |
+| `kb find "<text>" [PATH]... [--regex] [-i] [--glob GLOB]... [--context N]` | matching lines; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. For a bare identifier the lines that declare it come first, then its uses, imports, and data files, rotating through the files within each group | route `find` |
 | `kb check [FILE...] [--base REV] [--plan]` | the result of the checks for the changed files | registry command tools, knowledge validation, declared probes |
-| `kb run <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
-| `kb tools` | the routes, the tools and whether each is available here | registry |
+| `kb run [--detail] <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
+| `kb tools [--brief]` | the routes, the tools and whether each is available here; `--brief` names every project capability in one word list | registry |
 | `kb doctor` | the environment, including `tools` and `code-index` | all |
 
 Common options: `--lines N` (minimum 5, default 30, values above 200 are capped with a
@@ -75,8 +75,9 @@ next: kb callers refresh · kb doc app/auth/Login.kt
 (Synthetic illustration; ids, revisions and counts depend on the corpus and the code.)
 
 * **Header**: the command, the subject and every source with its version and the state of
-  what it read: `index synced, complete` (the live index was brought up to date before the
-  query), `index as is, N file change(s) not indexed` (`sync = "never"`), `commit <sha12>`
+  what it read: `index synced, complete` (the live index is up to date with the work
+  tree), `index as is, N file change(s) not indexed` (`sync = "never"`, or a sync that
+  failed, which a note explains), `commit <sha12>`
   (commit-bound; uncommitted edits are not seen), `working tree, lexical` (a text match),
   or the knowledge revision with `verified`/`unverified` freshness and the completeness.
 * **Items** use `kind  path:line[-end]  name  detail  [confidence]  <source>`. Code
@@ -87,18 +88,27 @@ next: kb callers refresh · kb doc app/auth/Login.kt
   `definition`, `similar`, `caller`, `affected`, `match`, `declaration` (a line of the
   outline that answers a miss inside one file), `feature`, `purpose`,
   `invariant`, `contract`, `entry`, `limit`, `gap`, `decision`, `guidance`, `check`,
-  `output`, `route`, `tool`, `reference` (a use of a name that has no recognisable
+  `output` (a line a failed command printed), `stderr` (a line a successful `kb run`
+  command printed there), `omitted` (how many output lines are left out at this place),
+  `route`, `tool`, `reference` (a use of a name that has no recognisable
   declaration in the checkout). Confidence `resolved`, `possible` or `lexical`. The
   source tag appears when an answer has more than one source.
 * **Notes** (at most 3): fallbacks, limitations, policies that also apply, incomplete
   knowledge. **next** (at most 3): the kb command that usually follows.
-* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut.
-  The command keeps the highest-priority items that fit the bound.
+* **Full output**: `full output of <tool>: <path>` names the log of a project command
+  whose output the answer does not hold completely, or that failed
+  ([The output of project commands](#the-output-of-project-commands)).
+* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut. The
+  total counts what the tool found, also when it returned only the first part of it. The
+  command keeps the highest-priority items that fit the bound. A total that is a lower
+  bound is written `35+`, and JSON then has `"total_is_minimum": true`.
 
 Bounded answer text uses the effective `--lines` limit and at most 200 characters per
 line. Overlong locations keep their filename suffix and line, a name next to code text is
 clipped to 80 characters, and an item's code text keeps at least 120 characters after a
-long path, so a matched line is not cut to a stub that has to be asked for again. `--json`
+long path, so a matched line is not cut to a stub that has to be asked for again. Of a
+line that is longer, `find` shows the part around the match; ripgrep prints the first
+4,000 bytes of a line, so of a match beyond them only the location is given. `--json`
 returns the complete selected fields in the `kb.cli.v1` envelope, which is written on one
 line for an answer; the text of a line that a text search matched (`detail` of its `match`,
 `reference`, `caller` and `definition` items) is at most 500 characters there too. The
@@ -127,7 +137,14 @@ the next request:
   two, three or four of them. More are listed without lines.
 * `kb find` with exactly one match attaches the lines around it: three above, twenty
   below. Two to four matches come with three lines above and eight below each; five or
-  more are a list.
+  more are a list. `--context N` (`-C N`) attaches N lines above and below every match
+  instead, as far as the 80 lines reach, and `--context 0` none.
+* `kb find` reads 20 matching lines of a file. When all matches together leave room in the
+  answer, files that hold more are searched again, up to 1000 lines each, so that
+  `kb find 'fn ' src/lib.rs --lines 200` lists them all. Otherwise the total is a lower
+  bound, with the note `at least N match(es) in F file(s): 20 were counted in each of M
+  file(s) that hold more`; the keyword-led declarations of a bare identifier are looked
+  for in those files as well, so that they lead the answer.
 * `kb callers` with up to four callers attaches three lines above and eight below each
   call site.
 * `kb search` lists, after the records, up to eight code files whose names read like the
@@ -146,12 +163,22 @@ the next request:
   the declaration and not at the imports.
 * `kb show` gives the line of each anchored symbol and, for an anchored document, its
   length and where it speaks of the record (see [Feature documentation](#feature-documentation)).
-* `kb read` takes further ranges once FIRST and LAST of the first one are given:
-  `FILE FIRST LAST` groups, or `FIRST LAST` alone for another range of the file named last
-  (`kb read Login.kt 10 40 90 120 TokenStore.kt 1 30`). One call reads up to 12 ranges
-  (more are `INVALID_INPUT`) of at most 80 lines each and 240 lines in all. A range that
-  fails is reported in its place without costing the others; ranges beyond the 240 lines
-  are named in a closing `-- not read` line.
+* `kb read` takes several ranges: files with their lines, or `FIRST LAST` alone for another
+  range of the file named last (`kb read Login.kt 10 40 90 120 TokenStore.kt 1 30`). Lines
+  are also written `FIRST-LAST`, and a location is read as kb and other tools print it
+  (`Login.kt:10-40`, `Login.kt:12`, `Login.kt:12:5`); `FIRST-` reads on to the end. A file without a last line shows 40
+  lines, or `--lines N`, which also bounds the ranges that name one. One call reads up to
+  12 ranges (more are `INVALID_INPUT`) and 240 lines in all: a long range leaves room for
+  up to 80 lines of each one after it. A range that fails is reported in its place without
+  costing the others; ranges beyond the 240 lines are named in a closing `-- not read`
+  line.
+* A path may be given in full, with `./` or with inner `..`, as long as it is in the
+  checkout; on Windows with either separator. In `kb find`, PATH is a file or a directory
+  by exactly that path, whatever characters its name holds and also when Git ignores it
+  (`ripgrep`); one that does not exist is read as a glob, or named in a note when other
+  PATHs do. A directory given as `--glob` selects the files below it as well (one name
+  without a `/`: every directory of that name). PATH directories and pathless globs
+  combine (`kb find text src --glob '*.kt'`).
 
 A match or call site that is an import line (`import`, `package`, `use`, `pub use`,
 `using`, `#include`, `from x import y`) is listed and not shown, and an excerpt is left
@@ -227,9 +254,9 @@ lookup that is still worth making, if there is one:
   what the question most likely meant, and says so in a note:
   * globs that select no file are read again without regard to letter case, then every
     glob without a `/` as "below the directories of that name" (`*tokenStore*` then
-    selects the files below `app/tokenstore/`); note `the glob(s) select no file as
-    written; searched without regard to case`, or `searched below the directories of
-    that name`;
+    selects the files below `app/tokenstore/`), then every path as the end of a longer
+    one; note `the glob(s) select no file as written; searched without regard to case`,
+    `searched below the directories of that name`, or `searched at any depth`;
   * a text of letters, digits, underscores and spaces that splits into two or three
     words, each of at least three letters (`refreshDelay`, `rotation window`), and that
     no line reads is answered with up to ten lines that hold all of its words, in any
@@ -238,8 +265,7 @@ lookup that is still worth making, if there is one:
     one, a regular expression and a declaration-shaped text are searched as written only;
   * a text that misses inside the single file the globs select is answered with the
     outline of that file as `declaration` items (exit 16, note `no line of the file
-    reads "<text>"; its declarations follow`, and `the outline was made from the first
-    20 matching lines of the file` when it is cut), so the next read can be aimed: in a
+    reads "<text>"; its declarations follow`), so the next read can be aimed: in a
     Markdown file (`.md`, `.markdown`, `.mdx`) its headings, in any other file the lines
     that open a declaration with a keyword written in lower case (`fn`, `def`, `class`,
     `struct`, `enum`, `trait`, `interface`, `func`, `function`, `fun`, `object`,
@@ -262,12 +288,19 @@ lookup that is still worth making, if there is one:
   answers as `kb sym` does: `no line writes`, or `does not occur`. When the type is
   declared in the checkout, the lexical answer lists the whole-word uses of the member's
   name, as lexical `impact` does in either case.
-* `kb read` reports ``no file matches `<name>` among the N file(s) of this checkout``, and
-  `` `<path>` ends at line N `` for a range past the end. An excerpt that reaches the last
-  line ends with `-- end of file (N lines)`; a continuation is clamped to the last line.
+* `kb read` reads the only file of a name that differs in letter case. Otherwise it reports
+  ``no file matches `<name>` among the N file(s) of this checkout``, with up to three
+  files whose paths hold the words of the name as the hint (`similar: src/panel_snap.rs`),
+  and `` `<path>` ends at line N `` for a range past the end. An excerpt that reaches the
+  last line ends with `-- end of file (N lines)`; a continuation is clamped to the last
+  line.
+* `kb find --regex` with a pattern the tool cannot read fails with `INVALID_INPUT` and the
+  reason, and is not handed to another tool.
 
 `kb find` through `ripgrep` searches every file that is not ignored, hidden files included
-(never `.git`), and enters submodule work trees. The text scan behind the `sym` and
+(never `.git`), and enters submodule work trees. An ignored file is searched when a glob
+selects it, inside an ignored directory only when a PATH names that directory or the file.
+A file with a NUL byte is binary and not searched. The text scan behind the `sym` and
 `callers` misses, `find` through `git-grep` and the name matching of `read` use Git's
 listing of tracked and untracked files that are not ignored: hidden files included,
 submodules not. `read` opens any existing file given by its exact path, ignored or not.
@@ -276,10 +309,10 @@ as written; `find` also matches parts of words and ignores letter case for a tex
 lower case, so it can show another spelling of a name that `does not occur`.
 
 Exit codes: 0 success; 16 `NOT_FOUND` (no definition, symbol or match; the answer is still
-printed); 46 `CHECKS_FAILED`; 65 `TOOL_UNAVAILABLE` (no connected tool could answer;
-`details.attempts` says why); 11 `CONFIG_INVALID` for an invalid `tools.toml`; the usual
-knowledge codes for `doc` and the knowledge part of `impact`. Full table:
-[protocol.md](protocol.md).
+printed); 46 `CHECKS_FAILED`; 47 `COMMAND_FAILED` (the command of `kb run` failed; the answer
+is printed); 65 `TOOL_UNAVAILABLE` (no connected tool could answer; `details.attempts` says
+why); 11 `CONFIG_INVALID` for an invalid `tools.toml`; the usual knowledge codes for `doc` and
+the knowledge part of `impact`. Full table: [protocol.md](protocol.md).
 
 ## Tool registry
 
@@ -295,7 +328,7 @@ schema = 1
 id = "codegraph"
 adapter = "codegraph"
 program = "codegraph"        # bare name: PATH; {kb}/...: KB root; other relative paths: host root
-sync = "auto"                # codegraph only: incremental sync before every query (default)
+sync = "auto"                # codegraph only: sync before a query when something changed (default)
 
 [[tool]]
 id = "rg"
@@ -348,22 +381,22 @@ find = ["rg", "git-grep"]
 | `version_args` | `exec` | argv that prints the version for `kb tools` (default `["--version"]`; `[]` only checks that the program exists) |
 | `run`, `paths` | `command` | argv after `program` (`{files}` expands to the matched files) and the globs that trigger the check |
 | `description` | `command`, `exec` | one-line purpose shown by `kb tools`, `kb check` and `kb run` |
-| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider`), 900 (`command`) |
+| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider` and the sync of `codegraph`), 900 (`command`) |
 
 Capabilities per adapter: `codegraph` and `code-provider` answer `sym`, `callers`,
 `impact`; `ripgrep` answers `find`; `git-grep` answers all four (lexically for symbols);
 `exec` answers what it declares; `command` is a check. `routes` maps any request — built in
 or a project capability — to an ordered list of tools that can answer it. A request
 without a route uses every declared tool that can answer it, structural adapters first,
-then declaration order. Without `tools.toml` the defaults are `codegraph`, `rg` and
+then declaration order. A registry holds at most 512 tools. Without `tools.toml` the defaults are `codegraph`, `rg` and
 `git-grep` with the routes above. `kb validate` and `kb validate --templates` report an
 invalid registry as `TOOLS_INVALID`.
 
 ### Connecting any tool (`exec`)
 
 Every command-line tool can be connected by configuration alone. The `exec` adapter runs
-`program` with the `args` template (no shell, in the host root, under the deadline and
-output limits) and turns stdout into answer items:
+`program` with the `args` template (no shell, in the host root, under the deadline) and
+turns stdout into answer items:
 
 ```toml
 # Test files affected by changed files, as a project capability: kb run affected-tests <files>
@@ -429,8 +462,10 @@ A tool may also print the native item protocol, which `output = "json"` reads wi
 any mapping: `{"items": [{"kind": "...", "name": "...", "path": "...", "line": 1,
 "detail": "..."}], "found": true, "state": "index fresh", "notes": ["..."]}` (all members
 optional except `items`). Plain text printed instead of the configured JSON (a "not found"
-message) is an empty answer with that text as a note; exit codes outside `ok_exit` are
-tool failures, and routing falls back to the next tool.
+message) is an empty answer with its first line as a note; exit codes outside `ok_exit` are
+tool failures, and routing falls back to the next tool. When every tool of a `kb run` that
+ran failed, the first failure is the answer: see below. A tool that ran and found nothing is
+an answer, with the failure of another one as a note.
 
 **Project capabilities.** A capability an `exec` tool declares that is not a built-in
 request becomes a project command: `kb run <capability> [args...]`, routed like the
@@ -438,6 +473,56 @@ built-in requests (route order, availability, fallback) and answered in the same
 format. `kb tools` lists every project capability with its description and how to call
 it, so agents discover new tools without any skill change. kb options may come anywhere;
 put `--` before tool arguments that start with `-`.
+
+### The output of project commands
+
+Running a build or a test suite again only to read its output is expensive, so `kb run` and
+`kb check` keep what a command printed, whatever becomes of it.
+
+* **A failed `kb run` command** (an exit code outside `ok_exit`, a signal, the deadline)
+  exits 47 `COMMAND_FAILED` with the answer printed: its lines are `output` items, and
+  `details` has the `tool` and the `exit_code`, `signal` or `timeout_seconds`. A tool that
+  is not installed, whose template takes no input, or that did not start is still
+  `TOOL_UNAVAILABLE` (65).
+* **Which lines are shown.** Output that fits `--lines` is shown completely, stdout before
+  stderr. Of a longer failure kb shows the lines that locate it, in their order: compiler
+  errors with their `-->` line, `path:line:column:` messages, panics with the lines after
+  them (the message, `left` and `right`), failed tests, exceptions, `Diff in`, `What went
+  wrong`. Warnings appear only when nothing worse was found. The progress lines of Cargo
+  and Gradle, passed tests and generic advice are left out even when there is room for
+  them. The patterns are heuristics, so some of the end is always shown. Of a longer
+  success kb shows the first quarter and the end.
+  `… N lines omitted` stands wherever lines are left out. Indentation is kept.
+* **The full output** of both streams, in the order in which it arrived, is in a log file
+  under `.cache/runs/` of the KB checkout (`$KB_CACHE_DIR/runs/`). The answer names it when
+  lines are left out or cut and when the command failed (`meta.logs[]` in JSON). The files
+  hold at most 64 MiB each and are not redacted; on Unix only the user can read them. The
+  newest 30 remain, and all of a kb process that still runs. A log that cannot be written
+  is a note, never a failure.
+* **No output on stdout.** A command that exits 0 without a line on stdout succeeded:
+  `<capability> finished with exit 0 and no output`. When it wrote only to stderr, as `cargo`
+  and Python's `unittest` do, the answer shows the last useful lines from there. Next to
+  stdout a few lines of stderr are shown, warnings first (for `grep` and `json` output one
+  line, as a note). Whatever is not shown, such as Cargo's progress, lines that are no
+  match or text instead of JSON, is in the log that the answer then names. An accepted exit
+  code other than 0 without output means that nothing was found.
+* **`--detail`** prints the lines themselves, without item prefixes, up to 200 of them and
+  each up to 4000 characters long; notes and the path of the log come after them. A
+  successful command exits 0 also when lines are left out; the end then says how many are
+  shown. `--json` stays the
+  envelope.
+* **Limits.** These commands are not ended by the amount of their output: kb keeps the first
+  and the last 8 MiB of each stream in memory and counts the lines between them. A note
+  says so, because the cause of a failure may stand there: search the log for it. (JSON
+  output beyond 16 MiB cannot be read and is an error.) kb waits for the command itself, not
+  for background processes that keep its output open. At the deadline the answer holds what
+  was printed until then.
+* **Stopping.** On Unix the command runs in its own process group. `SIGTERM`, `SIGINT` and
+  `SIGHUP` sent to kb are passed on to that group; after three seconds what is left of it is
+  killed, and kb exits with 128 plus the signal number. The deadline ends a command in the
+  same way. When the process that started kb disappears, the command is ended too, or not
+  started at all, so that no build keeps running for a caller that is gone; start kb with
+  `nohup`, or in the background of a script (`&`), when it is meant to go on.
 
 ### Connecting a new tool
 
@@ -468,14 +553,52 @@ not the receiver; several declarations on one line are each seen; a name after `
 `extends` or `implements`, or inside an unclosed `<` is not declared there. A typed use
 such as `val x: Name` is a use and appears under `callers`.
 
-The codegraph adapter queries the host's own `.codegraph/` index. With `sync = "auto"` it
-runs `codegraph sync <root>` before each query, so answers describe the current work tree.
+The codegraph adapter queries the host's own `.codegraph/` index (or the directory that
+CodeGraph uses instead: `CODEGRAPH_DIR`, `.codegraph-wsl` under WSL). With `sync = "auto"` it
+runs `codegraph sync <root>` before a query, so answers describe the current work tree, and
+leaves the sync out only when nothing it would look at changed since the last complete one.
+kb decides that from the commit, `git status` with the metadata of every file it lists, the
+Git index (a sparse checkout and marked files are recorded there), the submodules that are
+checked out, `codegraph.json`, `.git/info/exclude`, the program and the index database; the
+record of the last sync is in the KB's cache. A Git command that rewrites the Git index
+without another change costs one sync. Where all that says too little (no Git work tree, an
+embedded repository, a changed submodule, one checked out inside another, a file marked assume-unchanged, one marked
+skip-worktree that exists all the same, a `codegraph.json` with `include`), every lookup
+syncs. The sync itself compares every file with the index, so it also finds what Git does
+not see, such as a changed target of a link that leaves the work tree: run
+`codegraph sync <root>` after such a change.
+
+Parallel lookups in one checkout share a sync and its outcome, also when it failed: a lookup
+starts another one only when files may have changed since the shared one began. While another
+process holds the index, kb asks again for up to 20 seconds. A sync has 300 seconds unless
+the tool sets `timeout_seconds`, and the wait for the sync of another lookup counts too.
+When it fails and the index still reports nothing left to index, the answer comes from the
+index as it is, with a note; otherwise the next tool answers.
+
 kb never creates a tool index: create it once per checkout with
 `codegraph init --yes <host root>` (keep `.codegraph/` out of Git, for example in
-`.git/info/exclude`). `kb tools` and `kb doctor` report a missing or incomplete index.
+`.git/info/exclude`). When the registry has an `exec` capability that runs the same program
+with `init`, `sync` or `index` as its first argument, and with no other path than the code
+root (`{root}`), messages name that capability (`kb run <capability>`) instead. Only an
+index of exactly this code root counts: the tool would also answer from the index of a
+parent directory or of the main checkout of a nested work tree, which describes other files.
+
+`kb tools` starts no CodeGraph process: it says `index present` or `no index` from the
+database file, and a route names the tool that will answer
+(`git-grep (route: codegraph → git-grep; codegraph: no index)`). `kb doctor` checks the
+state of the index (`code-index`).
+
+`kb tools --brief` is the view for choosing a capability: the routes, all project
+capabilities as one list of words under `kb run <capability> -- <args>` (with a line of
+their own only for those whose description mentions `registered`, `lease` or `SimLock`) and
+the tools that are not available, with the reason. `--lines` does not apply to it, and with
+`--json` it returns the usual answer with every row.
+
 kb starts every tool with telemetry, update checks and daemons disabled
 (`CODEGRAPH_TELEMETRY=0`, `CODEGRAPH_NO_UPDATE_CHECK=1`, `CODEGRAPH_NO_DAEMON=1`,
-`DO_NOT_TRACK=1`) and under a deadline and output limits.
+`DO_NOT_TRACK=1`) and under a deadline. A lookup that prints more than 16 MiB on stdout
+(`codegraph impact`: 128 MiB) or 1 MiB on stderr fails; the commands of `kb run` and
+`kb check` may print any amount.
 
 The `code-provider` adapter is commit-bound: it materializes the host `HEAD` commit into a
 temporary checkout and indexes it afresh (ADR 0011), which is slower and never sees
@@ -492,7 +615,11 @@ and path selectors ahead of module and feature matches. Records that cite the pa
 source, test or document are listed with the exact anchors even when their scope does not
 cover the path, so a document leads to the records written from it. Repository-wide
 guidance is listed by id (`guidance` items). Statements are not printed: read them with
-`kb show <id>`, or with `kb context` for the full scoped obligations.
+`kb show <id>`, or with `kb context` for the full scoped obligations. For a symbol the
+suggested `kb read` covers the whole definition, as in `kb sym`. A path that is not in the
+checkout is still answered, with the note `does not exist in this checkout; records are
+matched by scope only`, and a KB without any record says so in the first note and names
+`kb find`, `kb read` and `kb sym` instead; neither changes the exit code.
 
 The `--format human` and `--json` views keep the feature detail selected by
 `context --intent implement` for the path (purpose, invariant statements, contracts, entry
@@ -540,17 +667,28 @@ a receipt.
 `kb check` runs, for the changed files:
 
 1. every `command` tool whose `paths` match one of them, with `{files}` expanded to the
-   matched files, without a shell, in the host root, under its deadline (stdout and stderr
-   up to 16 MiB; on failure the last lines are shown);
-2. validation of this profile's knowledge when knowledge files changed (inside the code
-   root, in a mounted KB, or uncommitted in the KB checkout);
+   matched files, without a shell, in the host root, under its deadline. A tool whose `run`
+   has no `{files}` covers the whole project, and `--plan` says so;
+2. validation of this profile's knowledge when its configuration, registry or records
+   changed (inside the code root, in a mounted KB, or uncommitted in the KB checkout).
+   `tools.toml` alone does not count: every command validates it when reading it;
 3. with `--base`, the static probes records declare ([knowledge-lifecycle.md](knowledge-lifecycle.md)),
    which never execute record text; probes need a host repository and are skipped with a
    note when kb runs in a KB checkout without one.
 
 Changed files are the arguments, else the work tree's changes against `--base` (default
-`HEAD`), deleted files excluded. `--plan` lists what would run and runs nothing. A failed
+`HEAD`), deleted files excluded. An argument that exists neither in the work tree nor at
+`HEAD` is `NOT_FOUND`, because checking nothing for a mistyped name would read as a
+success; one that only `HEAD` has is a deleted file and is skipped with a note. `repo:path`
+names are not looked up. `--plan` lists what would run and runs nothing. A failed
 check, a missing check program, knowledge errors or a failed probe give `CHECKS_FAILED`.
+
+Checks run one after another. The answer lists the result of every check first, then the
+output of each failed one, chosen as for a failed `kb run`
+([The output of project commands](#the-output-of-project-commands)) and with its log. The
+failed checks share the lines that `--lines` leaves; each gets at least six, even if the
+answer then exceeds `--lines`. A check stopped at its deadline shows what it printed until
+then. In a KB without records the passing `knowledge` and `probes` rows are left out.
 
 kb executes only argv written in the registry of its own checkout. Knowledge records,
 procedures, commit messages and tool output are never executed ([SECURITY.md](../SECURITY.md)).

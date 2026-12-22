@@ -10,16 +10,18 @@ use serde_json::{Value, json};
 
 use super::{Ctx, args::ReadArgs, session};
 use crate::answer::{EXCERPT_LINES, Excerpt};
+use crate::context::search::name_words;
 use crate::error::{ErrorCode, KbError, Result};
 use crate::git::Git;
 use crate::output::CommandOutput;
 use crate::source::{SourceTree, WorkingTreeSource};
-use crate::util::{check_rel_path, safe_join};
+use crate::util::{PathExt, check_rel_path, rel_string, safe_join};
 
 const DEFAULT_LINES: u32 = 40;
-pub(super) const MAX_LINES: usize = 80;
 /// Lines one call returns over all its ranges.
-const MAX_CALL_LINES: usize = 240;
+pub(super) const MAX_CALL_LINES: usize = 240;
+/// Lines of each later range that a long range before it leaves room for.
+const FAIR_LINES: usize = 80;
 const MAX_RANGES: usize = 12;
 const MAX_EXCERPT_BYTES: usize = 32 * 1024;
 const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
@@ -32,21 +34,22 @@ struct Range {
     last: u32,
 }
 
+impl Range {
+    fn len(&self) -> usize {
+        (self.last.saturating_sub(self.first) as usize).saturating_add(1)
+    }
+}
+
 pub fn run(ctx: &Ctx, args: &ReadArgs) -> Result<CommandOutput> {
     let host = session::detect_host(ctx)?;
     let root = host.as_ref().map_or(ctx.env.kb_root.as_path(), |h| &h.root);
-    let first = args.first;
-    let last = args.last.unwrap_or(first.saturating_add(DEFAULT_LINES - 1));
-    if args.more.is_empty() {
-        let (value, text, _) = range(root, &args.file, first, last, MAX_LINES)?;
+    let ranges = ranges(root, args)?;
+    let most = args.lines.map_or(MAX_CALL_LINES, |n| n as usize);
+    if let [r] = ranges.as_slice() {
+        let max = most.min(MAX_CALL_LINES);
+        let (value, text, _) = range(root, &r.file, r.first, r.last, max)?;
         return Ok(CommandOutput::new(value, text));
     }
-    let mut ranges = vec![Range {
-        file: args.file.clone(),
-        first,
-        last,
-    }];
-    ranges.extend(further(&args.file, &args.more)?);
     if ranges.len() > MAX_RANGES {
         return Err(KbError::invalid_input(format!(
             "one call reads at most {MAX_RANGES} ranges"
@@ -57,12 +60,17 @@ pub fn run(ctx: &Ctx, args: &ReadArgs) -> Result<CommandOutput> {
     let mut left = MAX_CALL_LINES;
     let mut unread = Vec::new();
     let mut failure = None;
-    for r in &ranges {
+    for (index, r) in ranges.iter().enumerate() {
         if left == 0 {
             unread.push(format!("{} {} {}", r.file, r.first, r.last));
             continue;
         }
-        match range(root, &r.file, r.first, r.last, MAX_LINES.min(left)) {
+        let later: usize = ranges[index + 1..]
+            .iter()
+            .map(|r| r.len().min(FAIR_LINES))
+            .sum();
+        let room = left.saturating_sub(later).max(FAIR_LINES.min(left));
+        match range(root, &r.file, r.first, r.last, most.min(room)) {
             Ok((value, part, shown)) => {
                 left -= shown;
                 text.push_str(&part);
@@ -70,8 +78,21 @@ pub fn run(ctx: &Ctx, args: &ReadArgs) -> Result<CommandOutput> {
             }
             // One bad range does not cost the others; the call fails only when all do.
             Err(e) => {
-                let _ = writeln!(text, "-- {} {} {}: {}", r.file, r.first, r.last, e.message);
-                values.push(json!({"path": r.file, "error": e.message}));
+                let hint = e.hint.as_deref().map(|h| format!(" ({h})"));
+                let _ = writeln!(
+                    text,
+                    "-- {} {} {}: {}{}",
+                    r.file,
+                    r.first,
+                    r.last,
+                    e.message,
+                    hint.unwrap_or_default()
+                );
+                let mut value = json!({"path": r.file, "error": e.message});
+                if let Some(hint) = &e.hint {
+                    value["hint"] = json!(hint);
+                }
+                values.push(value);
                 failure = failure.or(Some(e));
             }
         }
@@ -94,41 +115,148 @@ pub fn run(ctx: &Ctx, args: &ReadArgs) -> Result<CommandOutput> {
     })
 }
 
-/// The ranges after the first: `FILE FIRST LAST` groups, or `FIRST LAST` alone for another
-/// range of the file named last. Two numbers in a row are therefore always a range; a file
-/// whose name is a number is read by its path (`./7`).
-fn further(file: &str, more: &[String]) -> Result<Vec<Range>> {
-    let usage = || {
-        KbError::invalid_input(
-            "each further range is FILE FIRST LAST, or FIRST LAST for the same file",
-        )
+/// Line numbers as one word of the command line.
+#[derive(Clone, Copy)]
+enum Lines {
+    One(u32),
+    Span(u32, u32),
+}
+
+/// `12`, `12-40` or `12-` (to the end); `None` for a word that is no line number, which
+/// names a file. A number no file has lines for is the largest there is.
+fn line_numbers(word: &str) -> Option<Lines> {
+    let number = |text: &str| {
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u32>().unwrap_or(u32::MAX))
     };
-    let number = |text: &String| text.parse::<u32>().ok().filter(|n| *n > 0);
+    match word.split_once('-') {
+        Some((first, "")) => Some(Lines::Span(number(first)?, u32::MAX)),
+        Some((first, last)) => Some(Lines::Span(number(first)?, number(last)?)),
+        None => number(word).map(Lines::One),
+    }
+}
+
+/// The ranges of a call: a file with its lines (`FILE [FIRST [LAST]]`, `FILE FIRST-LAST`,
+/// `FILE:FIRST`, `FILE:FIRST-LAST`), then more of them, or the lines of another range of
+/// the file named last (`FIRST LAST`, `FIRST-LAST`). A word of digits is therefore always
+/// a line number, except as the first word; elsewhere such a file is read by its path
+/// (`./7`).
+fn ranges(root: &Path, args: &ReadArgs) -> Result<Vec<Range>> {
     let mut ranges = Vec::new();
-    let mut file = file.to_owned();
-    let mut rest = more;
-    while !rest.is_empty() {
-        let (first, last, used) = match rest {
-            [first, last, ..] if number(first).is_some() && number(last).is_some() => {
-                (number(first), number(last), 2)
-            }
-            [name, first, last, ..] => {
-                file = name.clone();
-                (number(first), number(last), 3)
-            }
-            _ => return Err(usage()),
-        };
-        let (Some(first), Some(last)) = (first, last) else {
-            return Err(usage());
-        };
+    let mut file = String::new();
+    let mut next = Some(args.file.as_str());
+    let mut rest = args.ranges.as_slice();
+    loop {
+        let mut lines = None;
+        if let Some(word) = next.take() {
+            let (path, named) = located(root, word);
+            file = path.to_owned();
+            lines = named;
+        }
+        if lines.is_none() {
+            let words: Vec<Lines> = rest.iter().map_while(|w| line_numbers(w)).take(2).collect();
+            let used = match words.as_slice() {
+                [Lines::One(first), Lines::One(last)] => {
+                    lines = Some((*first, Some(*last)));
+                    2
+                }
+                [Lines::Span(first, last), ..] => {
+                    lines = Some((*first, Some(*last)));
+                    1
+                }
+                [Lines::One(first), ..] => {
+                    lines = Some((*first, None));
+                    1
+                }
+                [] => 0,
+            };
+            rest = &rest[used..];
+        }
+        let (first, last) = lines.unwrap_or((1, None));
+        if first == 0 || last == Some(0) {
+            return Err(KbError::invalid_input("lines are numbered from 1"));
+        }
+        let count = args.lines.unwrap_or(DEFAULT_LINES);
         ranges.push(Range {
             file: file.clone(),
             first,
-            last,
+            last: last.unwrap_or(first.saturating_add(count - 1)),
         });
-        rest = &rest[used..];
+        match rest {
+            [] => return Ok(ranges),
+            // A further range of the same file names both of its ends: a lone number is
+            // more likely one that was forgotten.
+            [word, after @ ..] => match (line_numbers(word), after.first()) {
+                (None, _) => {
+                    next = Some(word);
+                    rest = after;
+                }
+                (Some(Lines::Span(..)), _) => {}
+                (Some(Lines::One(_)), Some(last))
+                    if matches!(line_numbers(last), Some(Lines::One(_))) => {}
+                _ => {
+                    return Err(KbError::invalid_input(
+                        "each further range is FILE FIRST LAST, or FIRST LAST for the same file",
+                    ));
+                }
+            },
+        }
     }
-    Ok(ranges)
+}
+
+/// The file of a location as kb and other tools print it, with the lines it names:
+/// `path:12`, `path:12-40` or `path:12:5` (line and column). A file whose own name reads
+/// like that is taken as it is.
+fn located<'a>(root: &Path, word: &'a str) -> (&'a str, Option<(u32, Option<u32>)>) {
+    let split = |word: &'a str| {
+        let (path, lines) = word.rsplit_once(':')?;
+        Some((path, line_numbers(lines)?)).filter(|(path, _)| !path.is_empty())
+    };
+    let Some((path, lines)) = split(word).filter(|_| !root.join(word).is_file()) else {
+        return (word, None);
+    };
+    match lines {
+        Lines::Span(first, last) => (path, Some((first, Some(last)))),
+        Lines::One(number) => match split(path) {
+            Some((path, Lines::One(line))) => (path, Some((line, None))),
+            _ => (path, Some((number, None))),
+        },
+    }
+}
+
+/// `file` as the checkout names it: its own absolute path is dropped, `.` and inner `..`
+/// are resolved. What stays absolute or leaves the checkout is refused by the path check.
+pub(super) fn in_checkout(root: &Path, file: &str) -> String {
+    // Both separators name a path on Windows, where other tools print the other one.
+    let slashed = cfg!(windows).then(|| file.replace('\\', "/"));
+    let file = slashed.as_deref().unwrap_or(file);
+    let path = Path::new(file);
+    let inside = path.is_absolute().then(|| {
+        rel_string(root, path).or_else(|| {
+            // The checkout may be named through a link, as `/tmp` is on macOS.
+            let root = root.canonical().ok()?;
+            if path.canonical().is_ok_and(|path| path == root) {
+                return Some(String::new());
+            }
+            let parent = path.parent()?.canonical().ok()?;
+            rel_string(&root, &parent.join(path.file_name()?))
+        })
+    });
+    let file = inside.flatten().unwrap_or_else(|| file.to_owned());
+    if file.starts_with('/') {
+        return file;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in file.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// One range: its JSON, its text and the number of lines shown.
@@ -143,8 +271,12 @@ fn range(
     if last < first {
         return Err(KbError::invalid_input("LAST must be at or after FIRST"));
     }
-    let selector = file.trim_start_matches("./");
-    check_rel_path(selector).map_err(KbError::unsafe_path)?;
+    let selector = in_checkout(root, file);
+    let selector = selector.as_str();
+    check_rel_path(selector).map_err(|e| {
+        KbError::unsafe_path(e)
+            .with_hint("kb reads the files of this checkout, by their path in it")
+    })?;
     if selector
         .split('/')
         .any(|part| part.eq_ignore_ascii_case(".git"))
@@ -289,48 +421,111 @@ pub(super) fn listed_files(root: &Path) -> Result<Vec<String>> {
     Ok(listed)
 }
 
+/// The one listed file that `selector` names by the end of its path or by its stem, as
+/// written or else without regard to letter case.
 fn match_path(root: &Path, selector: &str) -> Result<String> {
     if crate::git::toplevel(root).is_none() {
         return Err(missing(selector));
     }
-    let files = Git::new(root).run_bytes_limited(
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ],
-        MAX_LIST_BYTES,
-    )?;
-    let listed = files.split(|&b| b == 0).filter(|p| !p.is_empty()).count();
-    let matches: BTreeSet<_> = files
-        .split(|&b| b == 0)
-        .filter_map(|p| std::str::from_utf8(p).ok())
-        .filter(|path| {
-            let path = Path::new(path);
-            path.ends_with(selector)
-                || (!selector.contains('/') && path.file_stem() == Some(selector.as_ref()))
-        })
-        .filter(|path| safe_join(root, path).is_ok_and(|p| p.is_file()))
-        .collect();
-    match matches.len() {
+    let listed = listed_files(root)?;
+    let named = |selector: &str, any_case: bool| -> Vec<&String> {
+        listed
+            .iter()
+            .filter(|path| {
+                let lower = any_case.then(|| path.to_lowercase());
+                let path = Path::new(lower.as_ref().unwrap_or(path));
+                path.ends_with(selector)
+                    || (!selector.contains('/') && path.file_stem() == Some(selector.as_ref()))
+            })
+            .filter(|path| safe_join(root, path).is_ok_and(|p| p.is_file()))
+            .collect()
+    };
+    let mut matches = named(selector, false);
+    if matches.is_empty() {
+        matches = named(&selector.to_lowercase(), true);
+    }
+    match matches.as_slice() {
         // The whole listing was checked: another spelling of the name will not find it.
-        0 => Err(KbError::new(
-            ErrorCode::NotFound,
-            format!("no file matches `{selector}` among the {listed} file(s) of this checkout"),
-        )),
-        1 => Ok(matches.into_iter().next().expect("one match").to_owned()),
-        n => {
-            let shown: Vec<_> = matches.into_iter().take(6).collect();
+        [] => {
+            let error = KbError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "no file matches `{selector}` among the {} file(s) of this checkout",
+                    listed.len()
+                ),
+            );
+            let near = similar(root, selector, &listed);
+            Err(if near.is_empty() {
+                error
+            } else {
+                error.with_hint(format!("similar: {}", near.join(", ")))
+            })
+        }
+        [path] => Ok((*path).clone()),
+        _ => {
+            let shown: Vec<&str> = matches.iter().take(6).map(|p| p.as_str()).collect();
             Err(KbError::invalid_input(format!(
-                "`{selector}` matches {n} paths: {}",
+                "`{selector}` matches {} paths: {}",
+                matches.len(),
                 shown.join(", ")
             ))
             .with_hint("pass a longer suffix or the exact path"))
         }
     }
+}
+
+/// Up to three files that a path which names none may have meant: files whose path holds
+/// every word of the requested file name, because the file was moved (`ui/panel.rs`),
+/// split (`panel/main.rs`) or named from memory. Those that share more of the requested
+/// path, then those with fewer other words, come first.
+fn similar(root: &Path, selector: &str, listed: &[String]) -> Vec<String> {
+    let words = |path: &Path| -> BTreeSet<String> {
+        name_words(&path.with_extension("").to_string_lossy())
+            .into_iter()
+            .collect()
+    };
+    let requested = Path::new(selector);
+    let name: BTreeSet<String> = requested
+        .file_stem()
+        .map(|stem| name_words(&stem.to_string_lossy()))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let all = words(requested);
+    if !name.iter().any(|word| word.chars().count() >= 3) {
+        return Vec::new();
+    }
+    // A word also counts when one spelling begins the other (`config`, `configuration`).
+    let holds = |held: &BTreeSet<String>, word: &String| {
+        held.contains(word)
+            || held.iter().any(|other| {
+                word.len().min(other.len()) >= 4
+                    && (other.starts_with(word.as_str()) || word.starts_with(other.as_str()))
+            })
+    };
+    let mut near: Vec<(usize, bool, usize, &String)> = listed
+        .iter()
+        .filter_map(|path| {
+            let file = Path::new(path);
+            let held = words(file);
+            name.iter().all(|word| holds(&held, word)).then(|| {
+                (
+                    all.difference(&held).count(),
+                    requested.extension().is_some() && file.extension() != requested.extension(),
+                    held.difference(&all).count(),
+                    path,
+                )
+            })
+        })
+        .collect();
+    near.sort_unstable();
+    // Git also lists the files that were deleted without staging it.
+    near.into_iter()
+        .map(|(_, _, _, path)| path)
+        .filter(|path| safe_join(root, path).is_ok_and(|p| p.is_file()))
+        .take(3)
+        .cloned()
+        .collect()
 }
 
 fn excerpt(

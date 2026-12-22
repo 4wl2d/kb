@@ -28,8 +28,14 @@ pub enum Selected {
     Exit(i32),
 }
 
-/// Environment variable naming the fingerprint a started runtime was selected for.
+/// Environment variable naming the fingerprint a started runtime was selected for, with
+/// `:<n>` when it was already set for the `kb` that selects, for the n-th time in a row.
+/// Engines take it out of the environment first thing; ones older than that hand it on to
+/// the programs they start.
 pub const SELECTED_ENV: &str = "KB_SELECTED_FINGERPRINT";
+
+/// Selections in a row after which a runtime that starts `kb` again is stopped.
+const MAX_SELECTIONS: u32 = 5;
 
 /// Subcommands the running `kb` always handles itself.
 pub const LOCAL_COMMANDS: [&str; 2] = ["engine", "self"];
@@ -108,8 +114,8 @@ pub fn select(args: &[OsString]) -> Selected {
     // Set by the `kb` that chose this binary as the runtime of a fingerprint; it concerns only
     // this process, so it is taken out of the environment before anything else runs (no
     // thread exists yet) and is not inherited by programs the engine starts.
-    let chosen_for = std::env::var_os(SELECTED_ENV);
-    if chosen_for.is_some() {
+    let chosen = std::env::var_os(SELECTED_ENV);
+    if chosen.is_some() {
         // SAFETY: called first thing in `main`, before any other thread is started.
         unsafe { std::env::remove_var(SELECTED_ENV) };
     }
@@ -157,21 +163,6 @@ pub fn select(args: &[OsString]) -> Selected {
     if fp == BUILD_FINGERPRINT {
         return Selected::Here;
     }
-    if chosen_for.as_deref().and_then(|v| v.to_str()) == Some(fp.as_str()) {
-        // Selecting again would start this same binary in a loop.
-        let exe = std::env::current_exe().unwrap_or_default();
-        return fail(
-            &scan,
-            &KbError::new(
-                ErrorCode::RuntimeIncompatible,
-                format!(
-                    "the runtime {} was selected for engine fingerprint {fp} but was built from other sources (build {BUILD_FINGERPRINT})",
-                    exe.display()
-                ),
-            )
-            .with_hint("replace it: remove that runtime directory, then run `kb engine bootstrap` or `kb engine install`"),
-        );
-    }
     let store = match Store::locate(&cwd) {
         Ok(s) => s,
         Err(e) => return fail(&scan, &e),
@@ -184,9 +175,45 @@ pub fn select(args: &[OsString]) -> Selected {
             Err(e) => return fail(&scan, &e),
         },
     };
+    // This binary is that runtime, although it was built from other sources: starting it
+    // again would not end. A `kb` that such a runtime's engine started (from a script or a
+    // hook) is another executable and selects as usual.
+    let same = |a: &Path, b: &Path| matches!((crate::util::canonicalize(a), crate::util::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+    if std::env::current_exe().is_ok_and(|exe| same(&exe, &binary)) {
+        return fail(
+            &scan,
+            &KbError::new(
+                ErrorCode::RuntimeIncompatible,
+                format!(
+                    "the runtime {} was selected for engine fingerprint {fp} but was built from other sources (build {BUILD_FINGERPRINT})",
+                    binary.display()
+                ),
+            )
+            .with_hint("replace it: remove that runtime directory, then run `kb engine bootstrap` or `kb engine install`"),
+        );
+    }
+    let round = selections(chosen.as_deref()).saturating_add(1);
+    if round > MAX_SELECTIONS {
+        return fail(
+            &scan,
+            &KbError::new(
+                ErrorCode::RuntimeIncompatible,
+                format!(
+                    "stopped after {MAX_SELECTIONS} engine selections in a row: the runtime {} (engine fingerprint {fp}) starts kb again",
+                    binary.display()
+                ),
+            )
+            .with_hint("a runtime must be an engine binary, not a script that calls kb: replace such a one with `kb engine bootstrap` or `kb engine install` after removing its directory; if the engine is fine, look for a script or hook that calls kb in a loop"),
+        );
+    }
+    let selected = if round == 1 {
+        fp.clone()
+    } else {
+        format!("{fp}:{round}")
+    };
     let envs: [(&str, &std::ffi::OsStr); 2] = [
         ("KB_ROOT", found.dir.as_os_str()),
-        (SELECTED_ENV, std::ffi::OsStr::new(&fp)),
+        (SELECTED_ENV, std::ffi::OsStr::new(&selected)),
     ];
     match platform::run_in_place(&binary, &args[1..], &envs) {
         Ok(code) => Selected::Exit(code),
@@ -201,6 +228,18 @@ pub fn select(args: &[OsString]) -> Selected {
             ),
         ),
     }
+}
+
+/// How many selections in a row led to this process, from the value of [`SELECTED_ENV`].
+fn selections(chosen: Option<&std::ffi::OsStr>) -> u32 {
+    let Some(value) = chosen.filter(|v| !v.is_empty()) else {
+        return 0;
+    };
+    value
+        .to_str()
+        .and_then(|v| v.split_once(':'))
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or(1)
 }
 
 /// No runtime serves `fp`: build it when `KB_AUTO_BOOTSTRAP=1`, else explain how to get one.
@@ -260,6 +299,14 @@ mod tests {
             .map(OsString::from)
             .collect();
         scan(&v)
+    }
+
+    #[test]
+    fn counts_the_selections_before_this_process() {
+        let n = |v: &str| selections(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(selections(None), 0);
+        assert_eq!((n(""), n("ab12"), n("ab12:3"), n("ab12:x")), (0, 1, 3, 1));
+        assert_eq!(n("ab12:4294967295"), u32::MAX);
     }
 
     #[test]

@@ -33,6 +33,27 @@ pub const BUILD_SCRIPT: &str = "core/cli/build.rs";
 /// Directory trees whose regular files are build inputs.
 pub const SOURCE_TREES: [&str; 1] = ["core/cli/src"];
 
+/// Files that tell engine sources from their leftovers: the manifest and the crate roots of
+/// the engine crate. A directory alone does not, since Git keeps one that still holds an
+/// ignored file.
+pub const SOURCE_MARKERS: [&str; 3] = [
+    "core/cli/Cargo.toml",
+    "core/cli/src/lib.rs",
+    "core/cli/src/main.rs",
+];
+
+/// Whether `root` holds engine sources at all. A KB checkout without them pins its engine
+/// only by the versions in `core/release.toml` and is served by the installed `kb`; one with
+/// some of the build inputs missing ([`is_partial`]) is a damaged engine checkout.
+pub fn has_sources(root: &Path) -> bool {
+    SOURCE_MARKERS.iter().any(|f| root.join(f).is_file())
+}
+
+/// Whether `root` holds engine sources of which some build inputs are missing.
+pub fn is_partial(root: &Path) -> bool {
+    has_sources(root) && input_paths(root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 /// Lowercase hex SHA-256 of `bytes`, hashing CRLF as LF.
 fn content_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

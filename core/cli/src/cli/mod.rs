@@ -125,6 +125,7 @@ fn command_name(c: &Command) -> &'static str {
 /// Entry point used by `main`. Returns the process exit code.
 pub fn run() -> i32 {
     let started = Instant::now();
+    crate::process::remember_caller();
     // Knowledge is read by the engine its checkout pins: run that engine when it is not
     // this binary.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -211,7 +212,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<CommandOutput> {
         cli.global.host.as_deref(),
         cli.global.quiet,
     )?;
-    check_runtime(&env.manifest)?;
+    check_runtime(&env.manifest, &env.kb_root)?;
     let ctx = Ctx {
         env,
         global: cli.global,

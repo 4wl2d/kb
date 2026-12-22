@@ -120,7 +120,9 @@ fn begin(ctx: &Ctx, args: &ProposeBeginArgs) -> Result<CommandOutput> {
         let mut templates = Vec::new();
         for kind in ["feature", "invariant", "contract", "decision", "procedure", "reference", "gap"] {
             let path = format!("core/templates/records/{kind}.md");
-            let bytes = read_file_limited(&safe_join(&ctx.env.kb_root, &path)?, 512 * 1024)?;
+            let file = safe_join(&ctx.env.kb_root, &path)?;
+            if !file.exists() { return Err(crate::integrate::template::missing(&path)); }
+            let bytes = read_file_limited(&file, 512 * 1024)?;
             let text = String::from_utf8(bytes).map_err(|_| KbError::invalid_input("template is not UTF-8"))?;
             templates.push(json!({"kind": kind, "path": path, "template": text}));
         }

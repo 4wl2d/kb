@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{ErrorCode, KbError, Result};
+use crate::git::local::{self, Found};
 use crate::git::{Git, check_revision_arg, git_failure};
 use crate::glob::{RepoGlob, dir_prefixes};
 use crate::knowledge::{MetaEntry, Origin};
@@ -206,9 +207,18 @@ fn host_diff_inner(
         )
     })?;
     let git = Git::new(&top).with_index_file(index_file);
+    let head = head.unwrap_or("HEAD");
     let base_oid = resolve(&git, base, "base")?;
-    let head_oid = resolve(&git, head.unwrap_or("HEAD"), "head")?;
-    let merge_base = merge_base(&git, &base_oid, &head_oid)?;
+    let head_oid = if head == base {
+        base_oid.clone()
+    } else {
+        resolve(&git, head, "head")?
+    };
+    let merge_base = if head_oid == base_oid {
+        base_oid.clone()
+    } else {
+        merge_base(&git, &base_oid, &head_oid)?
+    };
 
     let mut args = vec![
         "diff",
@@ -274,6 +284,13 @@ fn host_diff_inner(
 }
 
 fn resolve(git: &Git, rev: &str, what: &str) -> Result<String> {
+    // As host detection does, without a process where the repository's files tell.
+    if rev == "HEAD"
+        && let Found::WorkTree(tree) = local::discover(&git.dir)
+        && let Some(Some(head)) = tree.head()
+    {
+        return Ok(head);
+    }
     git.resolve_commit(rev)?.ok_or_else(|| {
         KbError::invalid_input(format!(
             "{what} revision `{rev}` does not name a commit in the host repository"

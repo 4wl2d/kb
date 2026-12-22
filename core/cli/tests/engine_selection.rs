@@ -427,15 +427,201 @@ mod unix {
         assert_exit(&kb_at(&sb, &host, &["fail7"], &[]), 7);
     }
 
+    #[test]
+    fn a_kb_started_by_an_engine_that_hands_its_selection_on_selects_normally() {
+        let sb = Sandbox::new();
+        let root = sb.path().join("kb");
+        checkout(&root, Some("another engine"));
+        let fp = engine_fingerprint(&sb, &root);
+        let runtime = store(&sb).join(&fp).join("kb");
+        // An engine from before KB_SELECTED_FINGERPRINT runs a script that calls kb.
+        let engine = fake_engine("old", ENGINE_VERSION, &fp).replacen(
+            "case ",
+            &format!(
+                "case \"$1\" in run) shift; exec '{}' \"$@\" ;; esac\ncase ",
+                kb_bin().display()
+            ),
+            1,
+        );
+        executable(&runtime, &engine);
+        let o = kb_at(&sb, &root, &["run", "context", "--task", "x"], &[]);
+        assert_exit(&o, 0);
+        assert_eq!(
+            stdout(&o).trim(),
+            format!(
+                "old args=context --task x root={} selected={fp}:2",
+                root.display()
+            )
+        );
+        assert_exit(&kb_at(&sb, &root, &["run", "run", "fail7"], &[]), 7);
+    }
+
+    #[test]
+    fn a_runtime_that_only_calls_kb_again_is_stopped() {
+        let sb = Sandbox::new();
+        let root = sb.path().join("kb");
+        checkout(&root, Some("another engine"));
+        let fp = engine_fingerprint(&sb, &root);
+        let log = sb.path().join("rounds");
+        executable(
+            &store(&sb).join(&fp).join("kb"),
+            &format!(
+                "#!/bin/sh\necho round >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                kb_bin().display()
+            ),
+        );
+        let o = kb_at(&sb, &root, &["--json", "tools"], &[]);
+        assert_exit(&o, 50);
+        let v = envelope(&o);
+        assert_eq!(v["error"]["code"], "RUNTIME_INCOMPATIBLE", "{v:#}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("starts kb again"), "{message}");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 5);
+    }
+
+    #[test]
+    fn a_nested_linked_work_tree_does_not_use_the_enclosing_kb() {
+        let sb = Sandbox::new();
+        let host = sb.path().join("host");
+        sb.init_repo(&host);
+        fs::create_dir_all(host.join("app")).unwrap();
+        fs::write(host.join("app/a.txt"), "a\n").unwrap();
+        fs::write(host.join(".gitignore"), "/.kb/\n/trees/\n").unwrap();
+        sb.commit_all(&host, "app");
+        let mounted = host.join(".kb");
+        common::write_min_project(&mounted);
+        let root_of = |cwd: &Path, args: &[&str]| {
+            let mut all = vec!["--json", "engine", "info"];
+            all.extend_from_slice(args);
+            let o = kb_at(&sb, cwd, &all, &[]);
+            assert_exit(&o, 0);
+            envelope(&o)["result"]["checkout"]["root"].clone()
+        };
+        let enclosing = Value::from(mounted.to_str().unwrap());
+        assert_eq!(root_of(&host.join("app"), &[]), enclosing);
+        // Other repositories inside the host find its KB: submodules and clones.
+        let library = sb.path().join("library");
+        sb.init_repo(&library);
+        fs::create_dir_all(library.join("src")).unwrap();
+        fs::write(library.join("src/l.txt"), "l\n").unwrap();
+        sb.commit_all(&library, "library");
+        let url = library.to_str().unwrap();
+        sb.git(&host, &["submodule", "--quiet", "add", url, "lib"]);
+        sb.commit_all(&host, "library");
+        assert_eq!(root_of(&host.join("lib/src"), &[]), enclosing);
+        sb.git(&host, &["clone", "-q", url, "trees/clone"]);
+        assert_eq!(root_of(&host.join("trees/clone/src"), &[]), enclosing);
+
+        let tree = host.join("trees/topic");
+        let add = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            tree.to_str().unwrap(),
+        ];
+        sb.git(&host, &add);
+        let inside = tree.join("app");
+        let o = kb_at(&sb, &inside, &["--json", "tools"], &[]);
+        assert_exit(&o, 11);
+        let v = envelope(&o);
+        assert_eq!(v["error"]["code"], "CONFIG_INVALID");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(tree.to_str().unwrap()) && message.contains(mounted.to_str().unwrap()),
+            "{message}"
+        );
+        let hint = v["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("submodule update --init"), "{hint}");
+        assert_eq!(root_of(&inside, &[]), Value::Null);
+        // The same work tree answers the same from a submodule or a clone in it.
+        let init = ["submodule", "--quiet", "update", "--init", "lib"];
+        sb.git(&tree, &init);
+        sb.git(&tree, &["clone", "-q", url, "trees/clone"]);
+        for repository in ["lib/src", "trees/clone/src"] {
+            let o = kb_at(&sb, &tree.join(repository), &["--json", "tools"], &[]);
+            assert_exit(&o, 11);
+            let message = envelope(&o)["error"]["message"].clone();
+            assert!(
+                message.as_str().unwrap().contains(tree.to_str().unwrap()),
+                "{message}"
+            );
+        }
+        // Named explicitly, the enclosing KB serves it; a KB of its own wins.
+        let root = mounted.to_str().unwrap();
+        assert_eq!(root_of(&inside, &["--root", root]), enclosing);
+        assert_eq!(
+            root_of(&inside, &["--host", host.to_str().unwrap()]),
+            enclosing
+        );
+        common::write_min_project(&tree.join(".kb"));
+        assert_eq!(
+            root_of(&inside, &[]),
+            Value::from(tree.join(".kb").to_str().unwrap())
+        );
+        assert_eq!(
+            root_of(&tree.join("lib/src"), &[]),
+            Value::from(tree.join(".kb").to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_kb_above_every_checkout_serves_nested_work_trees_too() {
+        let sb = Sandbox::new();
+        let shared = sb.path().join("parent/.kb");
+        common::write_min_project(&shared);
+        let repo = sb.path().join("parent/repo");
+        sb.init_repo(&repo);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        sb.commit_all(&repo, "app");
+        // A work tree next to the checkout, one inside it and one inside that.
+        for (from, tree) in [
+            ("repo", "sibling"),
+            ("repo", "repo/wt"),
+            ("repo/wt", "repo/wt/deep"),
+        ] {
+            let path = sb.path().join("parent").join(tree);
+            let add = ["worktree", "add", "-q", "--detach", path.to_str().unwrap()];
+            sb.git(&sb.path().join("parent").join(from), &add);
+            let o = kb_at(&sb, &path, &["--json", "engine", "info"], &[]);
+            assert_exit(&o, 0);
+            assert_eq!(
+                envelope(&o)["result"]["checkout"]["root"],
+                shared.to_str().unwrap(),
+                "{tree}"
+            );
+        }
+        // A KB of the checkout itself is not shared: also not two work trees further in.
+        common::write_min_project(&repo.join(".kb"));
+        for tree in ["repo/wt", "repo/wt/deep"] {
+            let path = sb.path().join("parent").join(tree);
+            assert_exit(&kb_at(&sb, &path, &["tools"], &[]), 11);
+        }
+    }
+
     /// Toolchain stand-ins: rustc reports `release`; cargo writes a fake engine reporting
     /// the fingerprint it was asked to compile in, or fails / edits a source when told so
-    /// through the marker files next to it.
+    /// through the marker files next to it. rustup knows the toolchains under `rustup/`.
     fn toolchain(sb: &Sandbox, release: &str) -> PathBuf {
-        let bin = sb.path().join("toolchain");
+        let bin = sb.path().join("toolchain/bin");
+        executable(
+            &bin.join("rustup"),
+            "#!/bin/sh\nt=$(cd \"$(dirname \"$0\")/..\" && pwd)/rustup/$2/bin\n\
+             if [ \"$1\" != run ] || [ ! -d \"$t\" ]; then echo 'not installed' >&2; exit 1; fi\n\
+             program=$3; shift 3\nexec \"$t/$program\" \"$@\"\n",
+        );
+        rust_programs(&bin, release);
+        bin
+    }
+
+    fn rust_programs(bin: &Path, release: &str) {
         executable(
             &bin.join("rustc"),
             &format!(
-                "#!/bin/sh\nprintf 'rustc {release} (fake)\\nrelease: {release}\\nhost: x-fake\\n'\n"
+                "#!/bin/sh\nif [ \"$2\" = sysroot ]; then dirname \"$(dirname \"$0\")\"; exit; fi\n\
+                 printf 'rustc {release} (fake)\\nrelease: {release}\\nhost: x-fake\\n'\n"
             ),
         );
         let engine = fake_engine("built", ENGINE_VERSION, "$KBW_BUILD_FINGERPRINT")
@@ -445,7 +631,7 @@ mod unix {
         executable(
             &bin.join("cargo"),
             &format!(
-                "#!/bin/sh\nd=$(dirname \"$0\")\necho run >> \"$d/runs\"\n\
+                "#!/bin/sh\nd=$(dirname \"$0\")\necho \"run ${{RUSTC:-}}\" >> \"$d/runs\"\n\
                  if [ -f \"$d/fail\" ]; then echo 'fake build failure' >&2; exit 101; fi\n\
                  if [ -f \"$d/edit\" ]; then echo '// edited' >> core/cli/src/lib.rs; fi\n\
                  mkdir -p \"$CARGO_TARGET_DIR/release\"\n\
@@ -453,7 +639,6 @@ mod unix {
                  chmod 755 \"$CARGO_TARGET_DIR/release/kb\"\n"
             ),
         );
-        bin
     }
 
     fn runs(bin: &Path) -> usize {
@@ -540,6 +725,47 @@ mod unix {
         let o = run(&["probe"], &[("KB_AUTO_BOOTSTRAP", "1")]);
         assert_exit(&o, 0);
         assert!(stdout(&o).contains("built args=probe"), "{}", show(&o));
+    }
+
+    #[test]
+    fn bootstrap_uses_the_pinned_toolchain_of_rustup_behind_another_rustc() {
+        let sb = Sandbox::new();
+        let root = sb.path().join("kb");
+        checkout(&root, Some("another engine"));
+        let manifest = fs::read_to_string(root.join("core/release.toml")).unwrap();
+        let pinned = kb::versions::ReleaseManifest::parse(&manifest)
+            .unwrap()
+            .rust_toolchain;
+        let bin = toolchain(&sb, "0.0.1");
+        let own = bin.with_file_name("rustup").join(&pinned).join("bin");
+        let bootstrap = || {
+            let mut c = Command::new(kb_bin());
+            c.current_dir(&root).args(["--json", "engine", "bootstrap"]);
+            isolated_env(&mut c, &sb.home());
+            c.env("PATH", path_with(&bin)).output().unwrap()
+        };
+        // rustup without that toolchain: kb asks for it and installs nothing.
+        let o = bootstrap();
+        assert_exit(&o, 56);
+        let message = envelope(&o)["error"]["message"].to_string();
+        assert!(
+            message.contains(&format!("rustup toolchain install {pinned}")),
+            "{message}"
+        );
+        rust_programs(&own, &pinned);
+        assert_exit(&bootstrap(), 0);
+        assert_eq!(runs(&bin), 0);
+        // Its cargo ran, with its rustc and not the one on PATH.
+        assert_eq!(
+            fs::read_to_string(own.join("runs")).unwrap(),
+            format!("run {}\n", own.join("rustc").display())
+        );
+        let fp = engine_fingerprint(&sb, &root);
+        let info = fs::read_to_string(store(&sb).join(&fp).join("BUILD-INFO")).unwrap();
+        assert!(
+            info.contains(&format!("\nrustc=rustc {pinned} (fake)\n")),
+            "{info}"
+        );
     }
 
     #[test]

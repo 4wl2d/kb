@@ -9,7 +9,7 @@ operation is covered in [downstream.md](downstream.md).
 
 | requirement | source of truth | notes |
 |---|---|---|
-| Rust `1.98.1` with `rustfmt`, `clippy` | `rust-toolchain.toml`, `core/release.toml` `rust_toolchain` | rustup selects it automatically; without rustup, the `rustc` on `PATH` must report exactly this version or `kb engine bootstrap` fails with `TOOLCHAIN_MISMATCH` |
+| Rust `1.98.1` with `rustfmt`, `clippy` | `rust-toolchain.toml`, `core/release.toml` `rust_toolchain` | rustup selects it automatically; `kb engine bootstrap` uses the `rustc` on `PATH` when it reports exactly this version, else the toolchain of this version that rustup has installed (`rustup run`), else it fails with `TOOLCHAIN_MISMATCH` |
 | Git ≥ `2.38.0` | `core/release.toml` `min_git` | `kb update check` predicts conflicts with `git merge-tree --write-tree`; `kb doctor` checks the version |
 | `shellcheck` | CI | lints `install.sh`, the deprecated `kbw` forwarder and the shipped CI and hook shell templates |
 | macOS SDK headers | — | the bundled SQLite is compiled from source; if headers are not found, `export SDKROOT="$(xcrun --show-sdk-path)"` (`kb engine bootstrap` and `package` do this for their builds) |
@@ -68,6 +68,8 @@ modules) and the integration suites in `core/cli/tests/`:
 | `trust_workflow.rs`, `verify_workflow.rs` | stamps/drift/ledger/freshness and probes over real staged/committed inputs |
 | `evaluation.rs` | labeled routing metrics, chronological history, missingness and determinism |
 | `agent_cli.rs` | the agent commands (`sym`, `callers`, `impact <symbol>`, `doc`, `find`, `check`, `tools`): routing through the tool registry, fallbacks with notes, `NOT_FOUND` with the answer printed, forced and invalid routes, bounded and sorted answers, checks run without a shell (`--plan` runs nothing, `CHECKS_FAILED`), changed-knowledge validation and the knowledge part of `doc` and `impact`; a labeled shell stand-in replaces CodeGraph |
+| `run_output.rs` | what `kb run` and `kb check` keep of a command: the lines that locate failures in synthetic cargo, Gradle, unittest, ShellCheck and rustfmt output, both ends of a long success, the log and when it is named, `--detail`, `COMMAND_FAILED`, missing and deleted files; on Unix also signals, a lost parent, deadlines and output beyond the memory limit |
+| `code_index.rs` | the live CodeGraph index (unix only, a stand-in that records its calls): which changes bring a sync and which lookups skip it, one sync for parallel lookups, a held index, failed and overlong syncs, an index of another tree, an unwritable cache; `kb tools` and `--brief` |
 
 The optional provider crate has synthetic native-output tests and an end-to-end deadline
 test (`core/providers/tests/deadline.rs`): it drives the real `kb-code-provider` binary with
@@ -156,7 +158,7 @@ engine) and are compiled into the binary from `core/cli/src/versions.rs`.
 
 | version | kind | bump when | effect of a mismatch |
 |---|---|---|---|
-| `engine_version` | semver; equals `core/cli/Cargo.toml` `version` | every release | snapshot → `UPDATE_REQUIRED`; runtime vs checkout → `RUNTIME_INCOMPATIBLE`; release tag must be `v<engine_version>` |
+| `engine_version` | semver; equals `core/cli/Cargo.toml` `version` | every release | snapshot → `UPDATE_REQUIRED`; runtime vs checkout → `RUNTIME_INCOMPATIBLE` (neither for a KB checkout without engine sources); release tag must be `v<engine_version>` |
 | `document_schema` | integer (currently `2`, reads `1`/`2`) | format changes of records, registries or `project.toml` (with a migration) | unreadable file schema → `UNSUPPORTED_SCHEMA_VERSION`; snapshot contract mismatch → `UPDATE_REQUIRED` |
 | `protocol` | integer (`kb.cli.v<n>`) | an envelope field is removed or changes meaning; codes and exit codes stay stable within a version | snapshot → `UPDATE_REQUIRED` |
 | `index_schema` | integer | incompatible change of the SQLite layout | existing index rebuilt in place (`INDEX_REBUILT`); snapshot → `UPDATE_REQUIRED` |
@@ -221,8 +223,8 @@ freshness handling, like `codegraph.rs`) and is an engine change:
 1. Add one module in `core/cli/src/tools/` next to `codegraph.rs`, `provider.rs`,
    `grep.rs`, `exec.rs` and `command.rs`. It turns a `CodeQuery` into an `Outcome`: items with path,
    line, confidence and a `Source` that names the tool, its version and the state of what
-   it read. Start the program through `run_tool`, which applies the deadline, the output
-   limits and the shared environment (telemetry, update checks and daemons off). The
+   it read. Start the program through `run_tool` (`run_recorded` is for project commands),
+   which applies the deadline, the output limits and the shared environment (telemetry, update checks and daemons off). The
    adapter never creates a tool index or installs anything; a missing index makes the tool
    unavailable so routing falls back.
 2. Add an `AdapterKind` variant in `core/cli/src/model/tools.rs` with its name,

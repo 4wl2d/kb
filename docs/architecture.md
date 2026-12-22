@@ -48,7 +48,7 @@ core/providers/           optional out-of-process ast-index / CodeGraph referenc
 core/eval/                optional isolated, preregistered agent replay kit
 core/release.toml         bootstrap/compatibility manifest (line-parseable)
 project/                  project-owned knowledge (created by `kb init`)
-.cache/                   generated (engine stamp, git mirror, SQLite index, Cargo builds); git-ignored
+.cache/                   generated (engine stamp, git mirror, SQLite index, command logs, Cargo builds); git-ignored
 ```
 
 After `kb init --apply`:
@@ -449,7 +449,11 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   `GIT_TERMINAL_PROMPT=0`, `protocol.allow=never` plus the configured allowed protocols,
   `--no-tags --no-recurse-submodules --no-write-fetch-head`. Fetches into one mirror run one
   at a time across processes (advisory lock `kb-fetch.lock` in the mirror). Failure →
-  `FRESHNESS_UNVERIFIED`.
+  `FRESHNESS_UNVERIFIED`. The tip is always read from the ref the fetch wrote, never
+  inferred from an object the mirror already has. A warm call costs three processes in the
+  mirror (fetch, tip, manifest and profile config); whether Git can use the mirror at all is
+  checked only after one of its commands failed, and the content digest of a snapshot is
+  stored with it in the index.
   No TTL, no automatic offline fallback. `--offline` uses the last fetched approved revision
   (mirror), else (for `refs/heads/*` approved refs) the KB checkout's remote-tracking ref,
   and reports `freshness = unverified`.
@@ -463,7 +467,8 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   reading commands: no pull/merge/rebase/reset/checkout/stash/submodule update.
 * **Engine compatibility**: before interpreting a snapshot, kb reads `core/release.toml` at
   that revision; a different `engine_version`, `document_schema`, `index_schema` or `protocol`
-  → `UPDATE_REQUIRED`. `kb doctor` (check `snapshot-engine`) applies the same test to the
+  → `UPDATE_REQUIRED` (for a KB checkout without engine sources, §9, `engine_version` may
+  differ). `kb doctor` (check `snapshot-engine`) applies the same test to the
   approved tip and the host pin from the mirror: `fail` for the revision `--snapshot auto`
   selects, `warn` for the other, `skip` when neither is known.
 * **Snapshot key** = sha256 over profile, profile config path, normalized source identity,
@@ -551,7 +556,8 @@ invalid records are `validate` diagnostics and the context reason `SNAPSHOT_INVA
 (`FRESHNESS_UNVERIFIED`=20, `UPDATE_REQUIRED`=21, `SNAPSHOT_NOT_FOUND`=22,
 `SKILL_OUTDATED`=23); 30–39 context (`CONTEXT_INCOMPLETE`=30, `CONTEXT_BUDGET_EXCEEDED`=31);
 40–49 checks (`VALIDATION_FAILED`=40, `ROUTING_TESTS_FAILED`=41, `DRIFT_DETECTED`=42,
-`ENGINE_DIVERGED`=43, `IMPACT_UNACKNOWLEDGED`=44, `CONFLICT`=45, `CHECKS_FAILED`=46); 50–59 runtime/update
+`ENGINE_DIVERGED`=43, `IMPACT_UNACKNOWLEDGED`=44, `CONFLICT`=45, `CHECKS_FAILED`=46,
+`COMMAND_FAILED`=47); 50–59 runtime/update
 (`RUNTIME_INCOMPATIBLE`=50, `UPDATE_CONFLICT`=51, `MIGRATION_FAILED`=52, `UPDATE_FAILED`=53,
 `RUNTIME_NOT_BOOTSTRAPPED`=54, `BOOTSTRAP_FAILED`=55, `TOOLCHAIN_MISMATCH`=56,
 `ARTIFACT_INVALID`=57, `PACKAGE_FAILED`=58); 60–69 environment (`GIT_ERROR`=60,
@@ -575,8 +581,16 @@ invocation first selects the engine that reads the checkout:
 
 * **Checkout.** `--root <dir>`, else `KB_ROOT`, else the nearest directory from the current
   directory upwards (then from `--host` upwards) that has `core/release.toml` or mounts a
-  checkout at `.kb` (`.kb/core/release.toml`). `kb engine ...`, `kb self ...`, top-level
-  `--help`/`--version` and invocations outside any checkout run in the started binary.
+  checkout at `.kb` (`.kb/core/release.toml`). A linked Git work tree (`git worktree add`)
+  that lies inside another checkout is a checkout of its own that may need another KB
+  revision, so the KB of the enclosing checkout (at its top or below) is not used silently
+  for it, nor for a submodule or clone in it. The error (`CONFIG_INVALID`) names that KB;
+  `--root`, `KB_ROOT` and `--host` still select it. A KB above the enclosing checkout is
+  shared by both and is used. Submodules and clones inside a host keep finding the host's
+  KB. kb reads this from the repository's files and searches on as before where that is not
+  conclusive (an unusual repository configuration; always on Windows). `kb engine ...`,
+  `kb self ...`, top-level `--help`/`--version` and invocations outside any checkout run in
+  the started binary.
 * **Fingerprint.** SHA-256 over the byte-sorted lines `<sha256>  <path>\n` of the engine
   build inputs: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `core/release.toml`,
   `core/cli/Cargo.toml`, `core/cli/build.rs` (when present) and the regular files under
@@ -592,10 +606,33 @@ invocation first selects the engine that reads the checkout:
   runtime the retired launcher built in the checkout (`<root>/.cache/runtime/<fp>/kb`), in
   place of the process: `exec` on Unix; on Windows a child with inherited standard streams
   whose exit status is passed on (Ctrl+C reaches the child; the parent outlives it). The
-  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`; a runtime that does not report the
-  fingerprint it was selected for fails with `RUNTIME_INCOMPATIBLE` instead of selecting
-  again. A checkout without complete engine sources is pinned only by its manifest's
-  versions, which the engine checks (`RUNTIME_INCOMPATIBLE`), and runs in-process.
+  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`. A `kb` that is itself the runtime
+  selected for the checkout but was built from other sources fails with
+  `RUNTIME_INCOMPATIBLE` instead of starting itself again. Engines from before that
+  variable hand it on to the programs they start, so a `kb` found with it set selects as
+  usual and counts (`<fingerprint>:<n>`); after 5 selections in a row it stops with the same
+  error, which ends a runtime that is only a script calling `kb`.
+* **Checkouts without engine sources** hold the project layer (`project/`, `.gitignore`),
+  `core/release.toml`, `core/templates` and `core/skills`, but no `core/cli`, `Cargo.toml`,
+  `Cargo.lock` or `rust-toolchain.toml`. What decides is that `core/cli/Cargo.toml`,
+  `core/cli/src/lib.rs` and `core/cli/src/main.rs` are all missing: a directory left behind
+  with ignored files is no engine. They have no fingerprint and no runtime: the
+  installed `kb` serves them in-process, and they pin it only by the versions in
+  `core/release.toml`. The contract versions (`document_schema`, `protocol`, `index_schema`,
+  `skill_protocol`) must equal the running engine's, or every command fails with
+  `RUNTIME_INCOMPATIBLE`; `engine_version` may differ, for the checkout and for the
+  snapshots it reads (§6). `kb engine info` reports `pinned_by: "manifest"` with the runtime
+  status `this-binary` or `incompatible` (and the `mismatches`); `engine bootstrap`,
+  `install`, `package` and `fingerprint` have nothing to work on and say so
+  (`CONFIG_INVALID`); `kb doctor` skips the engine divergence, and the skill bundle when
+  `core/skills` is missing too. Without `core/templates` or `core/skills`, `propose begin`
+  and `integrate --generate` fail with `NOT_FOUND`. The generated bundle names the
+  `engine_version` of the manifest, whichever `kb` renders it. `kb update divergence`
+  compares only the engine files that are there and counts the others (`absent`),
+  `kb schema --check` has nothing to check without `core/schemas`, and `kb update prepare`
+  leaves out what the upstream adds to engine directories that the downstream removed
+  (`left_out`). A checkout with only part of the engine sources also runs in-process, but
+  under the exact rule; its errors say to restore the sources or to remove them all.
 * **Store.** `KB_RUNTIME_DIR`, else `%LOCALAPPDATA%\kb\runtime` (Windows),
   `$XDG_DATA_HOME/kb/runtime` when set, `~/Library/Application Support/kb/runtime` (macOS)
   or `~/.local/share/kb/runtime`. Runtimes are content-addressed (`<fp>/{kb,BUILD-INFO}`),
@@ -604,9 +641,11 @@ invocation first selects the engine that reads the checkout:
 Runtimes are created only by explicit actions, always handled by the started `kb`:
 
 * `kb engine bootstrap` builds from source (`cargo build --release --locked -p kb` in the
-  checkout, pinned toolchain checked through `rustc -vV` in the checkout, `SDKROOT` set on
-  macOS) into `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value
-  is resolved against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
+  checkout, pinned toolchain checked through `rustc -vV` in the checkout; when the `rustc`
+  on PATH is another release but rustup has the pinned one installed, both run through
+  `rustup run <release>`, and no toolchain is ever installed; `SDKROOT` set on macOS) into
+  `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value is resolved
+  against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
   sources, fails (`BOOTSTRAP_FAILED`) if the inputs changed during the build, smoke-runs
   `kb --root <empty dir> --json version` (it must report this `engine_version` and
   fingerprint), writes `BUILD-INFO` and activates by rename.
@@ -626,7 +665,8 @@ Normal commands never build or install an engine: when no runtime serves the fin
 (first use, an engine edit, or a checkout moved to another engine) they fail with
 `RUNTIME_NOT_BOOTSTRAPPED` (exit 54). `KB_AUTO_BOOTSTRAP=1` opts in to implicit source
 builds (CI). `kb update prepare` bootstraps the target engine of its update worktree as an
-explicit, reported step (this `kb` with the worktree as root).
+explicit, reported step (this `kb` with the worktree as root); a worktree without engine
+sources needs none.
 
 Releases (`.github/workflows/release.yml`) carry `kb-<version>-<target>.tar.gz` for
 `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and
@@ -732,20 +772,30 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   (`sym`, `callers`, `impact`, `find` or a project capability an `exec` tool declares) to an
   ordered list of tools that answer it. Unknown fields,
   unknown tools in routes, unsupported capabilities and duplicate ids are errors
-  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). Absent file: defaults
+  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). At most 512 tools. Absent file: defaults
   `codegraph` → `rg` → `git-grep`.
 * **Code root**: the detected host repository, else the KB checkout. Answer paths are
   relative to it; its registry repo id (from `.kb.toml` or remotes) qualifies globs.
 * **Routing** (`sym`, `callers`, `impact <symbol>`, and `doc` for symbols): `--tool`, else the
-  route; a tool is skipped when its program does not resolve or `--version` fails; a tool
+  route; a tool is skipped when its program does not resolve or `--version` fails (not asked
+  of `codegraph` and `code-provider`, whose answers name the version); a tool
   that fails or does not find the symbol hands over to the next; each hand-over is a note.
   The first outcome that found the symbol wins, else the first non-empty outcome, else the
   first outcome; with no outcome at all `TOOL_UNAVAILABLE` (65) with `details.attempts`.
   `find` uses the first available tool. Routing never depends on model output.
-* **Adapters**: `codegraph` runs `status` (absent index → unavailable; kb never creates an
-  index), `sync` when `sync = "auto"`, then `query`/`callers`/`impact` with `--json` in the
+* **Adapters**: `codegraph` runs `sync` (when `sync = "auto"`), `status`, then
+  `query`/`callers`/`impact` with `--json` in the
   code root; non-exact symbol matches are dropped once an exact one exists and are labelled
-  `similar` otherwise. `code-provider` sends a `kb.code.v1` request for the code root's
+  `similar` otherwise. An index absent from exactly this root (`status` decides; an index of
+  a parent directory or another work tree counts as absent) makes it unavailable; kb never
+  creates one. `sync` and `status` are skipped when a digest of the work tree as Git sees it
+  (`HEAD`, `git status` and the metadata of the files it lists, the Git index, that of every
+  submodule, `codegraph.json`, `info/exclude`, the program) and the identity of the index
+  database equal those recorded after the last complete sync
+  (`tools/codegraph/freshness.rs`); without a digest it always syncs. Syncs of one root take
+  an advisory lock in the cache, whose file tells those who waited how the sync ended; they
+  wait up to 20 s for a foreign holder of the index and have 300 s by default, the wait for
+  the lock included. `code-provider` sends a `kb.code.v1` request for the code root's
   `HEAD` and validates the response against Git objects (§ ADR 0011); answers are labelled
   with the commit. `ripgrep` and `git-grep` search with fixed strings by default, smart
   case, at most 20 matches per file and 500 characters of a matched line, ranked from path
@@ -756,7 +806,8 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   or inside an unclosed `<` is not declared there), `callers` and `impact` its other
   whole-word uses, a typed use such as `val x: Name` among them. Every tool starts without
   a shell, in the code root, with telemetry, update checks and daemons disabled, under its
-  deadline, 16 MiB stdout and 1 MiB stderr.
+  deadline; lookups also under 16 MiB stdout (128 MiB for `codegraph impact`) and 1 MiB
+  stderr (`process::capture`).
 * **`exec`** (any command-line tool): expands the `args` template (`{subject}`, `{args}`,
   `{file}`, `{kind}`, `{depth}`, `{limit}`, `{globs}`, `{root}`, `{kb}`; an argument with an
   absent optional value is dropped; input a template cannot carry is refused), runs the
@@ -768,19 +819,36 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   answer with a note. At most 10,000 items are read.
 * **Project capabilities**: `kb run <capability> [ARG...]` routes a capability an `exec`
   tool declares (built-in names and `check`, `doc`, `context`, `run` are reserved) with the
-  same fallback rules and answer; an empty result exits 0. `kb tools` lists them with their
-  description; `doctor` warns when one has no available tool.
+  same fallback rules and answer; an empty result exits 0, also when another tool of the
+  route failed (a note). When every command that ran failed, the output of the first is the
+  answer and the error is `COMMAND_FAILED` (47);
+  `TOOL_UNAVAILABLE` remains for a route of which no command ran to an end. `kb tools`
+  lists them with their description; `doctor` warns when one has no available tool.
+* **Project commands** (`run`, `check`) are evidence, not lookups: `process::record` keeps
+  the first and last 8 MiB of each stream, never ends a command for its output, waits for
+  the command and not for its pipes, and returns the partial output at the deadline.
+  `runlog` writes both streams in arrival order to `<cache>/runs/` (directory 0700, files
+  0600, at most 64 MiB each, unredacted; the newest 30 and those of running kb processes
+  stay; a failure to write is a note).
+  `tools::evidence` (pure) selects the shown lines: for a failure the diagnostics it
+  recognizes and the end, for a success the first quarter and the end, with `omitted` items
+  between them. Whatever an answer leaves out makes it name the log. On Unix kb forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the command's
+  process group, kills it after three seconds and exits 128 + signal; the deadline and the
+  loss of the process that started kb, remembered when kb starts (not under `nohup` or for a
+  background job), end the group in the same way. On Windows
+  a command is killed at its deadline, and console events reach it directly.
 * **Answer** (`kb.answer.v1`, the `result` of the agent commands inside `kb.cli.v1`):
   `command`, `subject`, `sources[]` (`id`, `adapter`, `version?`, `state`), `items[]` (`kind`,
   `name?`, `path?`, `line?`, `end_line?`, `detail?`, `confidence?`, `source`), `shown`,
   `total`, `truncated`, `notes[]` (≤3), `next[]` (≤3), `excerpts[]?` (`path`, `first_line`,
-  `lines[]`, `next_line?`). Items keep their priority order and are cut to fit; text output
+  `lines[]`, `next_line?`). Items keep their priority order and are cut to fit; `omitted`
+  items count what is missing between output lines and are not part of `shown`; text output
   is at most `--lines` lines (minimum 5, default 30, values above 200 are capped with a
   note) of at most 200 characters, code text keeping at least 120 after a long path: header,
-  items, notes, `next:`, footer; excerpts follow the items outside that bound. An item line is
+  items, notes, `next:`, the logs of project commands, footer; excerpts follow the items outside that bound. An item line is
   `kind  path:line[-end]  name  detail  [confidence]  <source when several>`; `find` writes
   each path once and continues with `match  :LINE  text`. Deterministic for identical tool
-  output; timings and tool probes go to `meta`.
+  output; timings, tool probes and log paths go to `meta`.
 * **Excerpts**: numbered source lines that save the read after a lookup, at most 80 per
   answer, clipped at 300 columns in text. `sym` attaches a single definition (three lines
   above it and its span, 15 lines when the tool reports no end; `next:` names the
@@ -793,12 +861,13 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   control characters is left out, and all excerpts of one answer together hold at most
   32 KiB.
 * **`read`**: `kb read <path> [FIRST [LAST]]` prints numbered lines of one file of the code
-  root's working tree, headed by its path: 40 lines from `FIRST` by default, at most 80; a
+  root's working tree, headed by its path: 40 lines from `FIRST` by default, at most 240; a
   longer request names the line to resume at, and the last line of the file is marked.
   Further ranges need `FIRST` and `LAST` of the first one:
   `kb read <path> FIRST LAST [[<path>] FIRST LAST]...`, a group without a path being another
-  range of the file named last; at most 12 ranges (more are `INVALID_INPUT`), 80 lines per
-  range and 240 per call, the ranges beyond 240 lines named in a closing `-- not read` line.
+  range of the file named last; at most 12 ranges (more are `INVALID_INPUT`) and 240 lines
+  per call, of which every later range is left up to 80, the ranges beyond 240 lines named
+  in a closing `-- not read` line.
   The path is exact, or a unique path suffix or file stem among the files Git lists; no such
   file and a range past the end are `NOT_FOUND`. `read` runs no tool and its result is not a
   `kb.answer.v1` answer.
@@ -853,20 +922,27 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   feature detail: registry features in scope, the feature record's purpose, invariant
   statements, contracts, the feature record's `source` anchors as entry points, boundaries
   as limits, gaps and decisions, with policies that also apply as a note. Incomplete
-  knowledge becomes a note; the knowledge source names the revision, freshness and
+  knowledge, a KB without records and a path that is not in the checkout (its records are
+  matched by scope only) become notes; the knowledge source names the revision, freshness and
   completeness. `doc` exits 0 unless the subject cannot be resolved; it is orientation,
   `context` remains the obligation contract.
 * **`impact <symbol>`**: the routed dependents (the target itself excluded), then the
   features and records governing the affected files (one line each); a knowledge failure
   becomes a note. Diff mode (`--base`/`--head`/`--working-tree`) is unchanged (§11).
-* **`check`**: files from the arguments, else the work-tree diff against `--base` (default
-  `HEAD`, deletions excluded). Runs every `command` tool whose `paths` match (argv with
+* **`check`**: files from the arguments (each in the work tree, or deleted since `HEAD` and
+  then skipped with a note; anything else is `NOT_FOUND`), else the work-tree diff against
+  `--base` (default `HEAD`, deletions excluded). Runs every `command` tool whose `paths` match (argv with
   `{files}` → matched files, `{kb}`/`{host}` prefixes expanded), validates the profile's
-  knowledge when knowledge files changed, and with `--base` evaluates declared probes
+  knowledge when files under its content prefixes changed (configuration, registry,
+  records), and with `--base` evaluates declared probes
   through `verify` (only with a host repository; otherwise a note says they were skipped). `--plan` runs nothing. Failure of any part: `CHECKS_FAILED` (46).
+  All results come first; the output of the failed checks follows and shares the remaining
+  lines, at least six each.
   Commands come only from the registry; nothing a record supplies is executed (ADR 0015).
 * **`tools`** lists routes (and the tool that would answer), tools with adapter,
-  capabilities, version, availability and the CodeGraph index state; it never syncs.
+  capabilities, version, availability and whether the code root has a CodeGraph index. It
+  asks for the versions of at most 8 programs at a time and starts no CodeGraph process.
+  `--brief` prints every capability as a word list, outside the `--lines` bound.
   **`doctor`** adds `tools` (fail when a routed capability has no available tool, warn when
   symbol requests fall back to lexical answers or a check program is missing) and
   `code-index` (warn when the routed CodeGraph index is absent or incomplete).
