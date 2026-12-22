@@ -480,9 +480,9 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
 * **Symptom** (exit 11, `CONFIG_INVALID`): `the linked work tree <dir> has no KB checkout of its own; the one of the enclosing checkout, <kb>, is not used for it`.
 * **Cause**: `git worktree add` created the work tree inside another checkout and its `.kb` is
-  empty (submodules are not checked out in a new work tree) or missing. Older versions of
-  `kb` silently read the enclosing checkout's KB, which may be another revision than this
-  work tree pins.
+  empty (submodules are not checked out in a new work tree) or missing. The same holds in a
+  submodule or clone inside that work tree. Older versions of `kb` silently read the
+  enclosing checkout's KB, which may be another revision than this work tree pins.
 * **Fix**: `git -C <dir> submodule update --init -- .kb`, or choose the KB explicitly with
   `--root <kb>` or `KB_ROOT`; the pin is then still read from this work tree's `HEAD`.
 

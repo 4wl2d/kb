@@ -350,9 +350,9 @@ is the default of `--snapshot auto`, and its `repo`/`pin` feed host identificati
 ## Engine selection and the environment
 
 The checkout is `--root`, else `KB_ROOT`, else the nearest directory upwards from the current
-directory (then from `--host`) that is a KB checkout or mounts one at `.kb`; the search ends
-at the top of a linked work tree that lies inside another checkout (`CONFIG_INVALID` when
-that work tree has no KB of its own).
+directory (then from `--host`) that is a KB checkout or mounts one at `.kb`. In a linked work
+tree that lies inside another checkout, the KB of that checkout is not used (`CONFIG_INVALID`
+when the work tree has no KB of its own).
 
 Before a command runs, `kb` selects the engine that reads the checkout (architecture §9): the
 running binary when it was built from the checkout's engine sources or the checkout has none,
