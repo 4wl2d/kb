@@ -433,6 +433,8 @@ and exits with verify's code.
   carries `branch`, `worktree` (under `.cache/update/`), the failing `step`, `command`,
   `exit_code` and the tail of the `output` (for conflicts: `conflicts` and `next_steps`).
   The worktree is kept for inspection and the main checkout is not modified.
+* A conflict in `project/README.md` alone, the placeholder `kb init` replaced, does not stop
+  either command: your version is kept and listed as `resolved`.
 * **Fix**: resolve in the worktree (kb never resolves semantic conflicts), commit, run
   `kb migrate --apply`, `kb integrate --generate --apply` and `kb validate` there,
   and set `revision`/`ref` in `project/upstream.toml`; or discard the attempt:

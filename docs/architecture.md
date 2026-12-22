@@ -657,7 +657,8 @@ Normal commands never build or install an engine: when no runtime serves the fin
 (first use, an engine edit, or a checkout moved to another engine) they fail with
 `RUNTIME_NOT_BOOTSTRAPPED` (exit 54). `KB_AUTO_BOOTSTRAP=1` opts in to implicit source
 builds (CI). `kb update prepare` bootstraps the target engine of its update worktree as an
-explicit, reported step (this `kb` with the worktree as root).
+explicit, reported step (this `kb` with the worktree as root); a worktree without engine
+sources needs none.
 
 Releases (`.github/workflows/release.yml`) carry `kb-<version>-<target>.tar.gz` for
 `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and

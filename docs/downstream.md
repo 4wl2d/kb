@@ -428,7 +428,9 @@ update check: upstream v0.1.1 = 323c06a5ab5e (from <...>/upstream)
   `project/upstream.toml` and commits. The main checkout (HEAD, index, work tree, other
   branches, runtime) is not modified and nothing is pushed. Conflicts stop with
   `UPDATE_CONFLICT` and leave the worktree for manual resolution; kb never resolves
-  semantic conflicts. A failing step stops with `UPDATE_FAILED` (53).
+  semantic conflicts. The one exception carries no decision: `project/README.md`, the
+  upstream's placeholder that `kb init` replaced, stays as it is in your `HEAD`; `check`
+  and `prepare` list it as `resolved`. A failing step stops with `UPDATE_FAILED` (53).
 * Then: review `git diff HEAD...kb-update/<ref>`, push the branch yourself, open a merge
   request (the `kb-knowledge` CI runs), merge after review, and remove the worktree
   (`git worktree remove`).
