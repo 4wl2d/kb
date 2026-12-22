@@ -132,6 +132,7 @@ fn every_command_works_without_engine_sources() {
     w.run(&["doc", "app/auth/Login.kt"], 0);
     w.run(&["tools"], 0);
     w.run(&["check", "app/auth/Login.kt"], 0);
+    w.run(&["schema", "--check"], 0);
     let base = w.sb.git(&w.host, &["rev-parse", "HEAD"]);
     write(&w.host.join("app/auth/New.kt"), "class New\n");
     let head = w.sb.commit_all(&w.host, "a change");

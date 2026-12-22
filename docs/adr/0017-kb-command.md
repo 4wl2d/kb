@@ -34,7 +34,9 @@ the same way in every repository, on Windows, Linux and macOS.
   knowledge only: they run in-process in the installed `kb`. Their manifest pins the
   contract versions (document schema, protocol, index schema, skill protocol), which the
   engine checks (`RUNTIME_INCOMPATIBLE`); `engine_version` may differ, because there is no
-  engine in the checkout that could differ from the one that runs.
+  engine in the checkout that could differ from the one that runs. `kb update` keeps the
+  engine out of such a downstream: new upstream files in engine directories it removed are
+  left out and listed, and absent engine files are no divergence.
 * `kb engine bootstrap|install|package|info|fingerprint` replace the `--kbw-*` flags.
   `bootstrap` builds from source with the pinned toolchain (`cargo build --release --locked
   -p kb`; through `rustup run` where another `rustc` comes first on PATH, never installing a

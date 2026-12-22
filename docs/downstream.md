@@ -57,10 +57,20 @@ or installed, and `core/release.toml` pins only the contract versions, not the e
 ([architecture.md](architecture.md), section 9). `core/templates` and `core/skills` must
 stay at the release that `core/release.toml` names: `kb propose begin` and
 `kb integrate --generate` read them. Keep `install.sh` as well when CI uses the shipped
-templates (they install that release with it). `kb engine bootstrap` and `kb engine install`
-do not apply. `kb update prepare` runs its steps with the installed `kb`, and every engine
-file you removed and the upstream changed is a conflict (remove it again); moving these
-files to a newer release by hand, in one reviewed change, does the same.
+templates (they install that release with it); their other steps work unchanged, since
+`kb update divergence` compares only the engine files that are there and `kb schema --check`
+has nothing to check without `core/schemas`. `kb engine bootstrap` and `kb engine install`
+do not apply. `kb update prepare` runs its steps with the installed `kb`. New files in engine
+directories you removed are left out and listed (`left_out`), but every engine file you
+removed and the upstream changed is a conflict. In the update worktree, remove those again
+and commit the merge:
+
+```sh
+git rm -rq --ignore-unmatch Cargo.toml Cargo.lock rust-toolchain.toml core/cli core/providers docs
+git commit --no-edit
+```
+
+Moving the files you keep to a newer release by hand, in one reviewed change, does the same.
 
 `origin` must be the product repository: it is the approved source that every knowledge
 query checks. The `upstream` remote is only a convenience; `kb update` takes the upstream
@@ -430,7 +440,9 @@ update check: upstream v0.1.1 = 323c06a5ab5e (from <...>/upstream)
   `UPDATE_CONFLICT` and leave the worktree for manual resolution; kb never resolves
   semantic conflicts. The one exception carries no decision: `project/README.md`, the
   upstream's placeholder that `kb init` replaced, stays as it is in your `HEAD`; `check`
-  and `prepare` list it as `resolved`. A failing step stops with `UPDATE_FAILED` (53).
+  and `prepare` list it as `resolved`. A downstream without engine sources (section 2) does
+  not get new files in engine directories it removed; both list them as `left_out`. A
+  failing step stops with `UPDATE_FAILED` (53).
 * Then: review `git diff HEAD...kb-update/<ref>`, push the branch yourself, open a merge
   request (the `kb-knowledge` CI runs), merge after review, and remove the worktree
   (`git worktree remove`).

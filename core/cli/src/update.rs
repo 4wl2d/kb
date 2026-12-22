@@ -10,7 +10,9 @@
 //!   (HEAD, index, work tree, other branches, runtime cache) is never modified, conflicts are
 //!   left for manual resolution, repository hooks are disabled and nothing is pushed. One
 //!   conflict is no decision: the upstream's placeholder `project/README.md`, which `kb init`
-//!   replaced, stays the downstream's own ([`keeps_own`]).
+//!   replaced, stays the downstream's own ([`keeps_own`]). A downstream without engine
+//!   sources also does not get new files in the engine directories it removed
+//!   ([`dropped_dirs`]).
 //! * `abandon` only removes `kb-update/*` branches whose worktree lives under `<cache>/update/`;
 //!   it is a dry-run unless `--apply`, and refuses a worktree with uncommitted, untracked or
 //!   conflicted files unless `--force`.
@@ -27,6 +29,7 @@ use crate::env::Env;
 use crate::error::{ErrorCode, KbError, Result};
 use crate::git::{Git, check_revision_arg, git_failure, redact};
 use crate::init::PROJECT_README;
+use crate::launcher::fingerprint::{SOURCE_MARKERS, has_sources};
 use crate::migrate;
 use crate::model::{ProfileConfig, ProfileLocation, UPSTREAM_FILE, UpstreamConfig};
 use crate::util::PathExt;
@@ -110,7 +113,7 @@ impl EngineRunner for KbRunner {
 
     fn bootstrap(&self, worktree: &Path) -> Result<Option<Output>> {
         // Without engine sources this kb serves the worktree in-process.
-        if !crate::launcher::fingerprint::has_sources(worktree) {
+        if !has_sources(worktree) {
             return Ok(None);
         }
         self.launch(worktree, &["engine", "bootstrap"]).map(Some)
@@ -164,6 +167,11 @@ pub struct MergePrediction {
     pub conflicts: Vec<String>,
     /// Conflicting paths of which `prepare` keeps the downstream's version ([`keeps_own`]).
     pub resolved: Vec<String>,
+    /// Files the upstream added to `dropped` directories; `prepare` leaves them out.
+    pub left_out: Vec<String>,
+    /// The engine directories this downstream removed ([`dropped_dirs`]).
+    #[serde(skip)]
+    dropped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -250,6 +258,8 @@ pub struct PrepareReport {
     pub upstream: UpstreamInfo,
     /// Conflicting paths of which the downstream's version was kept ([`keeps_own`]).
     pub resolved: Vec<String>,
+    /// Files the upstream added to engine directories this downstream removed; not taken.
+    pub left_out: Vec<String>,
     pub versions: BTreeMap<String, VersionChange>,
     pub schema: SchemaSupport,
     pub steps: Vec<StepReport>,
@@ -282,6 +292,9 @@ pub struct DivergenceReport {
     pub patched: Vec<PatchedEntry>,
     /// Declared patches that match no difference.
     pub unused_patches: Vec<String>,
+    /// Number of undeclared engine files of the base that are not in this checkout, which has
+    /// no engine sources: they are left out on purpose, not diverged.
+    pub absent: usize,
 }
 
 impl DivergenceReport {
@@ -334,7 +347,8 @@ pub fn check(env: &Env, loc: &ProfileLocation, src: &UpstreamSource) -> Result<C
     let cfg = migrate::effective_config(&env.kb_root, loc)?;
     let up = fetch_upstream(env, &cfg, src)?;
     let head = up.fetch_local_head(&repo)?;
-    let merge = predict_merge(&up.cache, &head, &up.info.commit)?;
+    let engine_paths = &env.manifest.engine_paths;
+    let merge = predict_merge(&up.cache, engine_paths, &head, &up.info.commit)?;
     let schema = schema_support(&migrate::project_schemas(&env.kb_root, loc)?, &up.manifest);
     let versions = version_changes(&env.manifest, &up.manifest);
     let uncommitted = repo.status()?;
@@ -436,7 +450,8 @@ pub fn prepare(
             short(&up.info.commit)
         )));
     }
-    let prediction = predict_merge(&up.cache, &repo.head, &up.info.commit)?;
+    let engine_paths = &env.manifest.engine_paths;
+    let prediction = predict_merge(&up.cache, engine_paths, &repo.head, &up.info.commit)?;
     let versions = version_changes(&env.manifest, &up.manifest);
     let uncommitted = repo.status()?;
 
@@ -482,7 +497,7 @@ pub fn prepare(
         &[
             "merge",
             "--no-ff",
-            "--no-edit",
+            "--no-commit",
             "--no-verify",
             "-m",
             &message,
@@ -490,25 +505,32 @@ pub fn prepare(
         ],
         &no_hooks(),
     )?;
-    let mut resolved = Vec::new();
-    if !merge.ok() {
-        let conflicts;
-        (resolved, conflicts) = unmerged_paths(&wgit)?.into_iter().partition(keeps_own);
-        if conflicts.is_empty() && (resolved.is_empty() || !prediction.clean) {
-            return Err(fail.error("merge", "git merge", merge.code, &merge.stderr));
-        }
-        for path in &resolved {
-            keep_own(&wgit, path)?;
-        }
-        if !conflicts.is_empty() {
-            let base = &repo.head;
-            return Err(conflict_error(&fail, &up.info, base, conflicts, resolved));
-        }
-        let commit = ["commit", "--no-verify", "--quiet", "-m", &message];
-        let o = wgit.output_with(&commit, &no_hooks())?;
-        if !o.ok() {
-            return Err(fail.error("merge", "git commit", o.code, &o.stderr));
-        }
+    let (resolved, conflicts): (Vec<_>, Vec<_>) =
+        unmerged_paths(&wgit)?.into_iter().partition(keeps_own);
+    if !merge.ok() && conflicts.is_empty() && (resolved.is_empty() || !prediction.clean) {
+        return Err(fail.error("merge", "git merge", merge.code, &merge.stderr));
+    }
+    for path in &resolved {
+        keep_own(&wgit, path)?;
+    }
+    let left_out = added_below(&wgit, &["--cached", "HEAD"], &prediction.dropped)?;
+    // In portions: a command line has a length limit (32 KiB on Windows).
+    for paths in left_out.chunks(100) {
+        let specs = literal(paths);
+        let mut args = vec!["rm", "--quiet", "--force", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        wgit.run(&args)?;
+    }
+    if !conflicts.is_empty() {
+        let base = &repo.head;
+        return Err(conflict_error(
+            &fail, &up.info, base, conflicts, resolved, left_out,
+        ));
+    }
+    let commit = ["commit", "--no-verify", "--quiet", "-m", &message];
+    let o = wgit.output_with(&commit, &no_hooks())?;
+    if !o.ok() {
+        return Err(fail.error("merge", "git commit", o.code, &o.stderr));
     }
 
     let mut steps = Vec::new();
@@ -604,6 +626,7 @@ pub fn prepare(
         base: repo.head.clone(),
         upstream: up.info,
         resolved,
+        left_out,
         versions,
         schema,
         steps,
@@ -616,7 +639,8 @@ pub fn prepare(
 }
 
 /// Engine-owned paths that differ between the recorded upstream base and the work tree
-/// (committed, staged, unstaged and untracked), minus declared `engine_patches`.
+/// (committed, staged, unstaged and untracked), minus declared `engine_patches`. In a
+/// checkout without engine sources only the engine files that are there count.
 pub fn divergence(env: &Env) -> Result<DivergenceReport> {
     let repo = KbRepo::open(env)?;
     let cfg = read_upstream_config(&env.kb_root)?;
@@ -643,12 +667,7 @@ pub fn divergence(env: &Env) -> Result<DivergenceReport> {
             )
         })?;
     }
-    let specs: Vec<String> = env
-        .manifest
-        .engine_paths
-        .iter()
-        .map(|p| format!(":(literal){p}"))
-        .collect();
+    let specs = literal(&env.manifest.engine_paths);
     let mut args = vec!["diff", "--name-status", "-z", "--no-renames", &commit, "--"];
     args.extend(specs.iter().map(String::as_str));
     let mut entries = parse_name_status(&repo.git.run_bytes(&args)?);
@@ -664,6 +683,8 @@ pub fn divergence(env: &Env) -> Result<DivergenceReport> {
     );
     entries.sort();
     entries.dedup();
+    let without_sources = !has_sources(&env.kb_root);
+    let mut absent = 0;
     let mut used = BTreeSet::new();
     let mut diverged = Vec::new();
     let mut patched = Vec::new();
@@ -681,6 +702,7 @@ pub fn divergence(env: &Env) -> Result<DivergenceReport> {
                     reason: p.reason.clone(),
                 });
             }
+            None if without_sources && e.status == "D" => absent += 1,
             None => diverged.push(e),
         }
     }
@@ -698,6 +720,7 @@ pub fn divergence(env: &Env) -> Result<DivergenceReport> {
         diverged,
         patched,
         unused_patches,
+        absent,
     })
 }
 
@@ -817,7 +840,7 @@ pub fn render_check(r: &CheckReport, human: bool) -> String {
     for c in &r.merge.conflicts {
         s.push_str(&format!("    conflict {c}\n"));
     }
-    s.push_str(&render_resolved(&r.merge.resolved));
+    s.push_str(&render_settled(&r.merge.resolved, &r.merge.left_out, human));
     if let Some(d) = &r.divergence {
         s.push_str(&format!(
             "  engine divergence: {} path(s), {} declared patch(es)\n",
@@ -827,6 +850,7 @@ pub fn render_check(r: &CheckReport, human: bool) -> String {
         for e in &d.diverged {
             s.push_str(&format!("    {} {}\n", e.status, e.path));
         }
+        s.push_str(&render_absent(d, "    "));
     }
     if human {
         for e in &r.uncommitted {
@@ -839,11 +863,31 @@ pub fn render_check(r: &CheckReport, human: bool) -> String {
     s
 }
 
-fn render_resolved(paths: &[String]) -> String {
-    paths
+fn render_settled(resolved: &[String], left_out: &[String], human: bool) -> String {
+    let mut s: String = resolved
         .iter()
         .map(|p| format!("    keeps the downstream's {p}\n"))
-        .collect()
+        .collect();
+    if !left_out.is_empty() {
+        s.push_str(&format!(
+            "    leaves out {} new file(s) in engine directories this downstream removed\n",
+            left_out.len()
+        ));
+    }
+    if human {
+        s.extend(left_out.iter().map(|p| format!("      {p}\n")));
+    }
+    s
+}
+
+fn render_absent(r: &DivergenceReport, indent: &str) -> String {
+    if r.absent == 0 {
+        return String::new();
+    }
+    format!(
+        "{indent}{} engine file(s) of the base are not in this checkout, which has no engine sources: not compared\n",
+        r.absent
+    )
 }
 
 pub fn render_prepare(r: &PrepareReport, human: bool) -> String {
@@ -855,7 +899,7 @@ pub fn render_prepare(r: &PrepareReport, human: bool) -> String {
         short(&r.upstream.commit),
         short(&r.base)
     );
-    s.push_str(&render_resolved(&r.resolved));
+    s.push_str(&render_settled(&r.resolved, &r.left_out, human));
     s.push_str(&render_versions(&r.versions, human));
     for step in &r.steps {
         s.push_str(&format!(
@@ -920,6 +964,7 @@ pub fn render_divergence(r: &DivergenceReport, human: bool) -> String {
     for p in &r.unused_patches {
         s.push_str(&format!("  unused patch declaration: {p}\n"));
     }
+    s.push_str(&render_absent(r, "  "));
     if human && r.diverged.is_empty() {
         s.push_str("no undeclared engine changes\n");
     }
@@ -1182,7 +1227,12 @@ pub fn url_protocol(url: &str) -> String {
     "file".into()
 }
 
-fn predict_merge(cache: &Git, head: &str, upstream: &str) -> Result<MergePrediction> {
+fn predict_merge(
+    cache: &Git,
+    engine_paths: &[String],
+    head: &str,
+    upstream: &str,
+) -> Result<MergePrediction> {
     let base = cache.output(&["merge-base", head, upstream])?;
     let merge_base = base.ok().then(|| base.stdout_str().trim().to_string());
     if cache.is_ancestor(upstream, head)? {
@@ -1192,6 +1242,8 @@ fn predict_merge(cache: &Git, head: &str, upstream: &str) -> Result<MergePredict
             clean: true,
             conflicts: Vec::new(),
             resolved: Vec::new(),
+            left_out: Vec::new(),
+            dropped: Vec::new(),
         });
     }
     let o = cache.output(&[
@@ -1207,7 +1259,15 @@ fn predict_merge(cache: &Git, head: &str, upstream: &str) -> Result<MergePredict
             // The merged tree id and the conflicting paths, then an empty field and messages.
             let end = o.stdout.windows(2).position(|w| w == b"\0\0");
             let (files, messages) = o.stdout.split_at(end.unwrap_or(o.stdout.len()));
-            let names: BTreeSet<String> = split_z(files).into_iter().skip(1).collect();
+            let mut names = split_z(files).into_iter();
+            let merged = names.next().unwrap_or_default();
+            let names: BTreeSet<String> = names.collect();
+            let dropped = match &merge_base {
+                Some(base) => dropped_dirs(cache, engine_paths, base, head)?,
+                None => Vec::new(),
+            };
+            let mut left_out = added_below(cache, &[head, &merged], &dropped)?;
+            left_out.retain(|p| !names.contains(p));
             let (resolved, conflicts): (Vec<_>, Vec<_>) = names.into_iter().partition(keeps_own);
             // Git also reports conflicts that belong to no file (a directory renamed to
             // several places), so the paths alone do not tell.
@@ -1221,6 +1281,8 @@ fn predict_merge(cache: &Git, head: &str, upstream: &str) -> Result<MergePredict
                 clean: o.code == 0 || (conflicts.is_empty() && reported == resolved.len()),
                 conflicts,
                 resolved,
+                left_out,
+                dropped,
             })
         }
         _ => Err(git_failure(&["merge-tree"], &o).with_hint(
@@ -1272,6 +1334,55 @@ fn keep_own(git: &Git, path: &str) -> Result<()> {
         git.run(&["rm", "--quiet", "--force", "--", path])?;
     }
     Ok(())
+}
+
+/// The engine directories of `base` that `head`, a downstream without engine sources, no
+/// longer has: it removed them, so what the upstream adds to them later is left out as well.
+fn dropped_dirs(git: &Git, engine_paths: &[String], base: &str, head: &str) -> Result<Vec<String>> {
+    let mut args = vec!["ls-tree", "--name-only", "-z", head, "--"];
+    args.extend(SOURCE_MARKERS);
+    if !git.run_bytes(&args)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dirs = |commit: &str| -> Result<BTreeSet<String>> {
+        let args = ["ls-tree", "-r", "-d", "--name-only", "-z", commit];
+        Ok(split_z(&git.run_bytes(&args)?).into_iter().collect())
+    };
+    let engine = |dir: &str| {
+        engine_paths.iter().any(|p| {
+            dir.strip_prefix(p.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+    };
+    let kept = dirs(head)?;
+    Ok(dirs(base)?
+        .into_iter()
+        .filter(|d| engine(d) && !kept.contains(d))
+        .collect())
+}
+
+/// Files below `dirs` that the diff of `revs` adds.
+fn added_below(git: &Git, revs: &[&str], dirs: &[String]) -> Result<Vec<String>> {
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let specs = literal(dirs);
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=A",
+    ];
+    args.extend_from_slice(revs);
+    args.push("--");
+    args.extend(specs.iter().map(String::as_str));
+    Ok(split_z(&git.run_bytes(&args)?))
+}
+
+/// Pathspecs that match exactly these paths and what is below them.
+fn literal(paths: &[String]) -> Vec<String> {
+    paths.iter().map(|p| format!(":(literal){p}")).collect()
 }
 
 fn unmerged_paths(git: &Git) -> Result<Vec<String>> {
@@ -1517,6 +1628,7 @@ fn conflict_error(
     base: &str,
     conflicts: Vec<String>,
     resolved: Vec<String>,
+    left_out: Vec<String>,
 ) -> KbError {
     let wt = fail.worktree.display().to_string();
     let next = vec![
@@ -1545,6 +1657,7 @@ fn conflict_error(
         "upstream": up,
         "conflicts": conflicts,
         "resolved": resolved,
+        "left_out": left_out,
         "next_steps": next,
     }))
     .with_hint(format!(

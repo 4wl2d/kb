@@ -290,7 +290,8 @@ nothing is written:
 
 * **Symptom**: `update divergence` exits 43: `N engine-owned path(s) diverge from upstream <rev>`, `details.diverged[]` = `{path, status}`; `doctor` shows `engine` as a warning.
 * **Cause**: a path listed in `core/release.toml` `engine_paths` differs (committed or not)
-  from the upstream base recorded in `project/upstream.toml` `revision`.
+  from the upstream base recorded in `project/upstream.toml` `revision`. In a checkout
+  without engine sources a missing file is no difference (`absent` counts them).
 * **Fix**: revert the change and make it upstream, then take it with `kb update prepare`; or,
   for an intentional downstream patch, declare it in `project/upstream.toml`:
 
@@ -438,6 +439,10 @@ and exits with verify's code.
   The worktree is kept for inspection and the main checkout is not modified.
 * A conflict in `project/README.md` alone, the placeholder `kb init` replaced, does not stop
   either command: your version is kept and listed as `resolved`.
+* A downstream without engine sources gets a conflict for every engine file it removed and
+  the upstream changed: remove them again
+  ([downstream.md](downstream.md#2-create-the-downstream)). New files in engine
+  directories it removed are left out and listed as `left_out`.
 * **Fix**: resolve in the worktree (kb never resolves semantic conflicts), commit, run
   `kb migrate --apply`, `kb integrate --generate --apply` and `kb validate` there,
   and set `revision`/`ref` in `project/upstream.toml`; or discard the attempt:

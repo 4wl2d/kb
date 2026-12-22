@@ -626,8 +626,12 @@ invocation first selects the engine that reads the checkout:
   (`CONFIG_INVALID`); `kb doctor` skips the engine divergence, and the skill bundle when
   `core/skills` is missing too. Without `core/templates` or `core/skills`, `propose begin`
   and `integrate --generate` fail with `NOT_FOUND`. The generated bundle names the
-  `engine_version` of the manifest, whichever `kb` renders it. A checkout with only part of
-  the engine sources also runs in-process, but under the exact rule.
+  `engine_version` of the manifest, whichever `kb` renders it. `kb update divergence`
+  compares only the engine files that are there and counts the others (`absent`),
+  `kb schema --check` has nothing to check without `core/schemas`, and `kb update prepare`
+  leaves out what the upstream adds to engine directories that the downstream removed
+  (`left_out`). A checkout with only part of the engine sources also runs in-process, but
+  under the exact rule; its errors say to restore the sources or to remove them all.
 * **Store.** `KB_RUNTIME_DIR`, else `%LOCALAPPDATA%\kb\runtime` (Windows),
   `$XDG_DATA_HOME/kb/runtime` when set, `~/Library/Application Support/kb/runtime` (macOS)
   or `~/.local/share/kb/runtime`. Runtimes are content-addressed (`<fp>/{kb,BUILD-INFO}`),

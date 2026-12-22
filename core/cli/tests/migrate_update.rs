@@ -702,12 +702,11 @@ fn update_prepare_conflict_keeps_main_checkout_and_abandon_cleans_up() {
     assert_eq!(main_state(&r), before);
 }
 
-/// A downstream made by `kb init` from an upstream that later edits the placeholder
-/// `project/README.md`, which init replaced: the only conflict kb settles itself.
-#[test]
-fn the_placeholder_readme_of_the_upstream_never_blocks_an_update() {
-    const README: &str = "project/README.md";
-    let sb = Sandbox::new();
+const README: &str = "project/README.md";
+
+/// An upstream with the templates and skills of this repository plus synthetic `engine`
+/// files, and a downstream that `kb init` made from it.
+fn initialized_downstream(sb: &Sandbox, engine: &[&str]) -> (PathBuf, PathBuf) {
     let up = sb.path().join("upstream");
     sb.init_repo(&up);
     for f in [".gitignore", "core/release.toml", README] {
@@ -717,19 +716,32 @@ fn the_placeholder_readme_of_the_upstream_never_blocks_an_update() {
     for dir in ["core/templates", "core/skills"] {
         copy_dir(&common::repo_root().join(dir), &up.join(dir));
     }
-    write(&up.join("docs/guide.md"), "guide\n");
+    for f in engine {
+        write(&up.join(f), &format!("{f} of 0.1.0\n"));
+    }
     sb.commit_all(&up, "engine 0.1.0 (synthetic upstream)");
     let down = sb.path().join("downstream");
     let (url, downstream) = (up.to_str().unwrap(), down.to_str().unwrap());
     sb.git(&sb.path(), &["clone", "-q", url, downstream]);
     let init = ["init", "--name", "Acme", "--namespace", "acme", "--apply"];
-    assert_exit(&kb_json(&sb, &down, &init).0, 0);
+    assert_exit(&kb_json(sb, &down, &init).0, 0);
     let config = down.join("project/project.toml");
     let text = fs::read_to_string(&config).unwrap();
     let local = text.replace("allowed_protocols = [", "allowed_protocols = [\"file\", ");
     assert_ne!(text, local);
     fs::write(&config, local).unwrap();
-    let own = sb.commit_all(&down, "initialize the project");
+    sb.commit_all(&down, "initialize the project");
+    (up, down)
+}
+
+/// A downstream made by `kb init` from an upstream that later edits the placeholder
+/// `project/README.md`, which init replaced: the only conflict kb settles itself.
+#[test]
+fn the_placeholder_readme_of_the_upstream_never_blocks_an_update() {
+    let sb = Sandbox::new();
+    let (up, down) = initialized_downstream(&sb, &["docs/guide.md"]);
+    let url = up.to_str().unwrap();
+    let own = sb.git(&down, &["rev-parse", "HEAD"]);
     let own_readme = fs::read_to_string(down.join(README)).unwrap();
 
     edit_first_line(&up.join(README), "# project/ (0.2.0)");
@@ -802,6 +814,113 @@ fn the_placeholder_readme_of_the_upstream_never_blocks_an_update() {
     let v = update("prepare", "v0.4.0", 0);
     let wt = PathBuf::from(v["result"]["worktree"].as_str().unwrap());
     assert_eq!(fs::read_to_string(wt.join(README)).unwrap(), own_readme);
+}
+
+/// A downstream that removed the engine: what the upstream adds to the removed directories
+/// would bring part of it back.
+#[test]
+fn an_update_never_brings_back_an_engine_the_downstream_removed() {
+    let sb = Sandbox::new();
+    let engine = [
+        "Cargo.toml",
+        "core/cli/Cargo.toml",
+        "core/cli/src/lib.rs",
+        "core/schemas/a.v1.schema.json",
+        "docs/guide.md",
+    ];
+    let (up, down) = initialized_downstream(&sb, &engine);
+    sb.git(&down, &[&["rm", "-q", "--"], &engine[..]].concat());
+    // `git rm` keeps a directory that holds an ignored file.
+    write(&down.join("core/cli/src/.DS_Store"), "ignored\n");
+    sb.commit_all(&down, "remove the engine sources");
+
+    // Both steps of the shipped CI templates that look at engine files pass.
+    let (out, v) = kb_json(&sb, &down, &["update", "divergence"]);
+    assert_exit(&out, 0);
+    assert_eq!(v["result"]["diverged"], serde_json::json!([]));
+    assert_eq!(v["result"]["absent"], engine.len());
+    // The engine files it kept still count.
+    let kept = down.join("core/skills/local.txt");
+    write(&kept, "local\n");
+    let (out, v) = kb_json(&sb, &down, &["update", "divergence"]);
+    assert_exit(&out, 43);
+    let local = serde_json::json!([{"status": "??", "path": "core/skills/local.txt"}]);
+    assert_eq!(v["result"]["diverged"], local);
+    fs::remove_file(&kept).unwrap();
+    let (out, v) = kb_json(&sb, &down, &["schema", "--check"]);
+    assert_exit(&out, 0);
+    assert!(v["result"]["skipped"].is_string(), "{v:#}");
+    let (out, _) = kb_json(&sb, &down, &["validate"]);
+    assert_exit(&out, 0);
+
+    // 0.2.0 adds files: new ones in removed directories, and a template.
+    for f in [
+        "core/cli/src/deep/new.rs",
+        "core/cli/src/main.rs",
+        "core/schemas/b.v1.schema.json",
+        "core/templates/UPSTREAM-0.2.0.txt",
+    ] {
+        write(&up.join(f), "of 0.2.0\n");
+    }
+    sb.commit_all(&up, "engine 0.2.0 (synthetic upstream)");
+    sb.git(&up, &["tag", "v0.2.0"]);
+    // 0.3.0 also changes files the downstream removed.
+    let manifest = up.join("core/release.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let version = format!("engine_version = \"{}\"", kb::versions::ENGINE_VERSION);
+    write(
+        &manifest,
+        &text.replace(&version, "engine_version = \"0.3.0\""),
+    );
+    write(&up.join("Cargo.toml"), "of 0.3.0\n");
+    write(&up.join("core/cli/src/lib.rs"), "of 0.3.0\n");
+    sb.commit_all(&up, "engine 0.3.0 (synthetic upstream)");
+    sb.git(&up, &["tag", "v0.3.0"]);
+
+    let update = |command: &str, reference: &str, code: i32| {
+        let url = up.to_str().unwrap();
+        let args = ["update", command, "--upstream", url, "--ref", reference];
+        let (out, v) = kb_json(&sb, &down, &args);
+        assert_exit(&out, code);
+        v
+    };
+    let added = serde_json::json!([
+        "core/cli/src/deep/new.rs",
+        "core/cli/src/main.rs",
+        "core/schemas/b.v1.schema.json"
+    ]);
+    let engine_files = |wt: &Path| {
+        let tracked = ["ls-files", "--", "Cargo.toml", "core/cli", "core/schemas"];
+        sb.git(wt, &tracked)
+    };
+    let v = update("check", "v0.2.0", 0);
+    assert_eq!(v["result"]["merge"]["left_out"], added, "{v:#}");
+    let v = update("prepare", "v0.2.0", 0);
+    assert_eq!(v["result"]["left_out"], added, "{v:#}");
+    let steps = v["result"]["steps"].as_array().unwrap();
+    assert!(steps.iter().all(|s| s["name"] != "bootstrap"), "{v:#}");
+    let wt = PathBuf::from(v["result"]["worktree"].as_str().unwrap());
+    assert_eq!(engine_files(&wt), "");
+    assert!(!wt.join("core/cli").exists() && !wt.join("core/schemas").exists());
+    assert!(wt.join("core/templates/UPSTREAM-0.2.0.txt").is_file());
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(sb.git(&wt, &status), "");
+
+    // Changed files stay conflicts; removing them again completes the update.
+    let changed = serde_json::json!(["Cargo.toml", "core/cli/src/lib.rs"]);
+    let v = update("check", "v0.3.0", 51);
+    assert_eq!(v["result"]["merge"]["conflicts"], changed, "{v:#}");
+    assert_eq!(v["result"]["merge"]["left_out"], added);
+    let v = update("prepare", "v0.3.0", 51);
+    let details = &v["error"]["details"];
+    assert_eq!(details["conflicts"], changed, "{v:#}");
+    assert_eq!(details["left_out"], added);
+    let wt = PathBuf::from(details["worktree"].as_str().unwrap());
+    sb.git(&wt, &["rm", "-q", "Cargo.toml", "core/cli/src/lib.rs"]);
+    sb.commit_all(&wt, "merge 0.3.0");
+    assert_eq!(engine_files(&wt), "");
+    let (out, _) = kb_json(&sb, &wt, &["validate"]);
+    assert_exit(&out, 0);
 }
 
 #[test]
