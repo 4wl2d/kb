@@ -884,7 +884,8 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   feature detail: registry features in scope, the feature record's purpose, invariant
   statements, contracts, the feature record's `source` anchors as entry points, boundaries
   as limits, gaps and decisions, with policies that also apply as a note. Incomplete
-  knowledge becomes a note; the knowledge source names the revision, freshness and
+  knowledge, a KB without records and a path that is not in the checkout (its records are
+  matched by scope only) become notes; the knowledge source names the revision, freshness and
   completeness. `doc` exits 0 unless the subject cannot be resolved; it is orientation,
   `context` remains the obligation contract.
 * **`impact <symbol>`**: the routed dependents (the target itself excluded), then the

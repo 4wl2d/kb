@@ -9,7 +9,7 @@ use std::path::Path;
 use super::Ctx;
 use super::agent::{self, Detail};
 use super::args::DocArgs;
-use super::cmd_code::{read_around, shell_word};
+use super::cmd_code::{read_definition, shell_word};
 use crate::answer::{Answer, Item};
 use crate::context::{ContextResult, ResolvedPath, Tier, UnitBody};
 use crate::error::Result;
@@ -89,7 +89,7 @@ pub fn run(ctx: &Ctx, args: &DocArgs) -> Result<CommandOutput> {
                     if let Some(line) = item.line
                         && answer.next.is_empty()
                     {
-                        answer.next(read_around(p, line));
+                        answer.next(read_definition(p, line, item.end_line));
                     }
                     item.detail = None;
                     answer.items.push(item);
@@ -128,11 +128,22 @@ pub fn run(ctx: &Ctx, args: &DocArgs) -> Result<CommandOutput> {
         }
         paths
     };
+    let detail = if compact {
+        Detail::CompactDoc
+    } else {
+        Detail::Doc
+    };
+    agent::knowledge(ctx, &ws, &paths, detail, &mut answer)?;
+    if path_subject && missing(&ws.roots, &paths[0]) {
+        let note = format!(
+            "`{}` does not exist in this checkout; records are matched by scope only",
+            paths[0]
+        );
+        answer.notes.insert(0, note);
+    }
     if compact {
-        agent::knowledge(ctx, &ws, &paths, Detail::CompactDoc, &mut answer)?;
         return Ok(agent::output(answer, args.answer.lines, None));
     }
-    agent::knowledge(ctx, &ws, &paths, Detail::Doc, &mut answer)?;
     if let [path] = paths.as_slice()
         && is_doc(path)
     {
@@ -159,6 +170,13 @@ fn is_doc(path: &str) -> bool {
 fn file_read(path: &str) -> String {
     let relative = if path.starts_with('-') { "./" } else { "" };
     format!("kb read {relative}{}", shell_word(path))
+}
+
+/// Is `spec` a path of this checkout (not of another repository) that is not there?
+fn missing(roots: &Roots, spec: &str) -> bool {
+    let (repo, path) = split_repo(spec);
+    repo.is_none_or(|r| roots.repo.as_deref() == Some(r))
+        && safe_join(&roots.code, path).is_ok_and(|p| p.symlink_metadata().is_err())
 }
 
 fn existing_doc<'a>(roots: &Roots, spec: &'a str) -> Option<&'a str> {
