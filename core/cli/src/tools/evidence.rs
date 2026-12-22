@@ -42,6 +42,23 @@ pub enum Part {
     Omitted(usize),
 }
 
+/// One entry of an excerpt before its text is made.
+enum Slot {
+    Line(usize),
+    Omitted(usize),
+}
+
+/// Whether `stream` holds no line an answer could show: it is empty, or all of it is blanks
+/// and control sequences.
+pub fn is_blank(stream: &Stream) -> bool {
+    if stream.lines() == 0 {
+        return true;
+    }
+    let (text, rest) = stream.kept();
+    let text = String::from_utf8_lossy(&text);
+    rest.is_none() && text.lines().all(|line| plain(line).trim().is_empty())
+}
+
 impl Output {
     /// The output of `streams`, one after the other: tools print their verdict last, on
     /// stdout or on stderr, and the order between the two is not reproducible.
@@ -118,23 +135,28 @@ impl Output {
         self.parts(&selected)
     }
 
-    /// At most `room` entries for a command that failed: the diagnostics, then its end.
+    /// At most `room` entries for a command that failed: all of its output when that fits,
+    /// else the diagnostics, then its end.
     pub fn diagnostics(&self, room: usize) -> Vec<Part> {
+        if self.total() <= room {
+            return self.parts(&(0..self.lines.len()).collect());
+        }
         if room < 2 {
             let line = self.headline().filter(|_| room == 1);
             return line.map(Part::Line).into_iter().collect();
         }
         let mut units = self.units();
-        // Compilers repeat a diagnostic per target.
-        let mut seen = HashSet::new();
+        // Compilers repeat a diagnostic per target. The same headline with other lines below
+        // it is not a repetition: those lines may still be shown.
+        let (mut seen, mut whole) = (HashSet::new(), HashSet::new());
         let mut repeated = HashSet::new();
         units.retain(|unit| {
-            let text = |i: &usize| self.lines[*i].text.as_str();
-            let new = seen.insert(unit.lines.iter().map(text).collect::<Vec<_>>());
-            if !new {
-                repeated.extend(unit.lines.iter().copied().chain(unit.context.clone()));
+            let text = |i: usize| self.lines[i].text.as_str();
+            let all = || unit.lines.iter().copied().chain(unit.context.clone());
+            if !whole.insert(all().map(text).collect::<Vec<_>>()) {
+                repeated.extend(all());
             }
-            new
+            seen.insert(unit.lines.iter().map(|i| text(*i)).collect::<Vec<_>>())
         });
         let failed = units.iter().any(|unit| unit.rank != Rank::Warning);
         units.retain(|unit| !failed || unit.rank != Rank::Warning);
@@ -179,33 +201,43 @@ impl Output {
     fn widen(&self, selected: &mut BTreeSet<usize>, lines: &[usize], room: usize) -> bool {
         let mut wider = selected.clone();
         wider.extend(lines);
-        let fits = self.parts(&wider).len() <= room;
+        let fits = self.layout(&wider).len() <= room;
         if fits {
             *selected = wider;
         }
         fits
     }
 
-    /// The selected lines with a count of what is left out before, between and after them.
+    /// The excerpt that shows the `selected` lines.
     fn parts(&self, selected: &BTreeSet<usize>) -> Vec<Part> {
-        let mut parts = Vec::new();
+        let part = |slot| match slot {
+            Slot::Line(i) => Part::Line(self.line(i)),
+            Slot::Omitted(count) => Part::Omitted(count),
+        };
+        self.layout(selected).into_iter().map(part).collect()
+    }
+
+    /// The selected lines with a count of what is left out before, between and after them.
+    fn layout(&self, selected: &BTreeSet<usize>) -> Vec<Slot> {
+        let mut slots = Vec::new();
         let mut next = 0;
         for i in selected.iter().copied().chain([self.lines.len()]) {
             let missing: usize = self.missing.range(next..=i).map(|(_, n)| n).sum();
             match i - next + missing {
                 0 => {}
                 // A marker would take as much room as the line.
-                1 if missing == 0 => parts.push(Part::Line(self.line(next))),
-                omitted => parts.push(Part::Omitted(omitted)),
+                1 if missing == 0 => slots.push(Slot::Line(next)),
+                omitted => slots.push(Slot::Omitted(omitted)),
             }
             if i < self.lines.len() {
-                parts.push(Part::Line(self.line(i)));
+                slots.push(Slot::Line(i));
             }
             next = i + 1;
         }
-        parts
+        slots
     }
 
+    /// The text of a shown line. Not for deciding which to show: a line can be megabytes long.
     fn line(&self, i: usize) -> String {
         let text = crate::git::redact(&self.lines[i].text);
         crate::answer::clip(&text, MAX_LINE)
@@ -233,11 +265,9 @@ impl Output {
                 Shape::Located => {
                     lines.extend(rest.clone().take(4).find(|j| text(j).starts_with("--> ")));
                 }
-                Shape::Following(count) => {
-                    lines.extend(rest.clone().take(count).take_while(|j| {
-                        !is_noise(text(j)) && !text(j).starts_with("stack backtrace")
-                    }))
-                }
+                Shape::Following(count) => lines.extend(rest.clone().take(count).take_while(|j| {
+                    !is_noise(&self.lines[*j].text) && !text(j).starts_with("stack backtrace")
+                })),
                 Shape::Indented => {
                     lines.extend(
                         rest.clone()
@@ -318,6 +348,8 @@ static SHELLCHECK: LazyLock<Regex> =
 /// What the headline of a diagnostic announces, or `None` for any other line.
 fn classify(line: &str) -> Option<(Rank, Shape)> {
     let text = line.trim_start();
+    // The rest of a very long line is data.
+    let text = &text[..text.floor_char_boundary(MAX_LINE)];
     let lower = text
         .chars()
         .take(200)
@@ -389,7 +421,9 @@ fn classify(line: &str) -> Option<(Rank, Shape)> {
     None
 }
 
-/// Progress, passed tests and advice that is the same for every failure.
+/// Cargo's and Gradle's progress, passed tests and advice that is the same for every failure.
+/// Only what a tool prints in exactly this form: `Checking foreign keys: 3 orphans` is not
+/// Cargo's `    Checking demo v0.1.0`.
 fn is_noise(line: &str) -> bool {
     const ADVICE: [&str; 11] = [
         "* Try:",
@@ -423,7 +457,7 @@ fn is_noise(line: &str) -> bool {
     let word = text.split(' ').next().unwrap_or_default();
     // Cargo aligns its verbs to the right of a column of twelve.
     let aligned = line.len() - text.len() + word.len() == 12;
-    (PROGRESS.contains(&word) && (aligned || line.len() == text.len()))
+    (aligned && PROGRESS.contains(&word))
         || ADVICE.iter().any(|a| text.starts_with(a))
         || text.ends_with(" ... ok")
         || (text.starts_with("> Task ") && !text.contains("FAILED"))
@@ -458,6 +492,7 @@ fn plain(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn output(texts: &[&str]) -> Output {
         let streams: Vec<Stream> = texts
@@ -499,7 +534,20 @@ mod tests {
         long.push_str(&numbered(40));
         long.push_str("thread 'a' panicked at src/b.rs:3:4:\nassertion failed\n");
         long.push_str(&numbered(9));
-        for source in ["", "one\n", "one\ntwo\n", "error: a\nerror: b\n", &long] {
+        let noise = "   Compiling demo v0.1.0\ntest a ... ok\n* Try:\n> Run with --info\n";
+        let repeated = "error: a\n  why\n\nerror: a\n  why\n\nerror: a\n  other\n";
+        let mixed = [&long, noise, repeated].concat();
+        let sources = [
+            "",
+            "one\n",
+            "one\ntwo\n",
+            "error: a\nerror: b\n",
+            noise,
+            repeated,
+            &long,
+            &mixed,
+        ];
+        for source in sources {
             let output = output(&[source]);
             for room in 0..=output.total() + 1 {
                 for parts in [output.ends(room), output.diagnostics(room)] {
@@ -558,6 +606,66 @@ mod tests {
         // Without any known pattern the end is what there is.
         let shown = text(&output(&[&numbered(50)]).diagnostics(3));
         assert_eq!(shown, ["<48>", "line 49", "line 50"]);
+    }
+
+    #[test]
+    fn a_repeated_headline_does_not_hide_what_is_new_below_it() {
+        let mut log = numbered(50);
+        for reason in ["disk full", "disk full", "no such table"] {
+            writeln!(log, "error: step failed\n  {reason}\n").unwrap();
+        }
+        let shown = text(&output(&[&log]).diagnostics(8));
+        assert_eq!(
+            shown[shown.len() - 5..],
+            [
+                "error: step failed",
+                "  disk full",
+                "<2>",
+                "error: step failed",
+                "  no such table"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_is_noise_only_in_the_form_a_known_tool_prints_it() {
+        let mut log = numbered(60);
+        log.push_str("Checking foreign keys: 3 orphans in orders\nrolled back\n");
+        let output = output(&[&log]);
+        let shown = text(&output.diagnostics(10));
+        assert!(shown.contains(&"Checking foreign keys: 3 orphans in orders".to_string()));
+        assert_eq!(output.useful().total(), 62);
+    }
+
+    #[test]
+    fn selecting_lines_does_not_depend_on_how_long_they_are() {
+        // Making the text of every candidate for every trial would take minutes.
+        let long = "x".repeat(20_000);
+        let mut stream = Stream::new(16 * 1024 * 1024);
+        for i in 0..150 {
+            stream.push(format!("src/a.c:{i}:1: error: {long}\n{long}\n").as_bytes());
+        }
+        let shown = Output::of(&[&stream]).diagnostics(200);
+        assert_eq!(shown.len(), 200);
+        assert_eq!(counted(&shown), 300);
+    }
+
+    #[test]
+    fn a_stream_of_control_sequences_is_blank() {
+        let blank = |text: &str| {
+            let mut stream = Stream::new(1024);
+            stream.push(text.as_bytes());
+            is_blank(&stream)
+        };
+        let nothing = [
+            "",
+            " \n\n",
+            "\u{1b}[0m\n",
+            "50%\r\u{1b}[K\n",
+            &"\n".repeat(2000),
+        ];
+        assert!(nothing.iter().all(|text| blank(text)));
+        assert!(!blank("\u{1b}[1mdone\u{1b}[0m\n"));
     }
 
     #[test]
@@ -644,7 +752,7 @@ mod tests {
             "   Compiling demo v0.1.0",
             "    Finished `dev` profile in 0.4s",
             "    Blocking waiting for file lock on package cache",
-            "Downloading crates ...",
+            " Downloading crates ...",
             "test a::b ... ok",
             "> Task :app:preBuild UP-TO-DATE",
             "* Try:",
@@ -655,6 +763,8 @@ mod tests {
         for line in [
             "  Compiling the list took too long",
             "    Running late",
+            "Running migration 0041_add_index",
+            "Updating index: 3 rows skipped, checksum mismatch",
             "test a::b ... FAILED",
             "> Task :app:compileKotlin FAILED",
             "* What went wrong:",
