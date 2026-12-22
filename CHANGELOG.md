@@ -55,17 +55,18 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   project capability as one word list and the missing tools with the reason. A registry may
   hold 512 tools (was 64).
 - `kb run`: a command that ran and failed is `COMMAND_FAILED` (exit 47, additive) with its
-  output as the answer, instead of `TOOL_UNAVAILABLE` with one line of stderr. The answer
-  shows the lines that locate the failure and the end of the output, and counts the lines
-  left out. A success without output on stdout states the exit code and the last useful
-  lines of stderr. `--detail` prints up to 200 output lines without item prefixes.
+  output as the answer, instead of `TOOL_UNAVAILABLE` with one line of stderr. Output that
+  fits is shown completely; of a longer one the answer shows the lines that locate the
+  failure and the end, and counts the lines left out. A success without output on stdout
+  states the exit code and the last useful lines of stderr. `--detail` prints up to 200
+  output lines without item prefixes.
 - `kb run` and `kb check` keep the full output of a command in a private log under
-  `.cache/runs/` (at most 64 MiB each, about 30 kept), named in the answer and in
-  `meta.logs[]`. They no longer end a command for the amount of its output or wait for
+  `.cache/runs/` (at most 64 MiB each, the newest 30 kept). The answer names it, as does
+  `meta.logs[]`, whenever it leaves something out or the command failed. They no longer end a command for the amount of its output or wait for
   background processes that hold it open, and return the partial output at the deadline.
 - On Unix `kb run` and `kb check` pass `SIGTERM`, `SIGINT` and `SIGHUP` on to the command,
   kill what is left after three seconds and exit with 128 plus the signal number. The
-  command also ends when the process that started kb disappears, except under `nohup` and
+  command also ends, or is not started, when the process that started kb is gone, except under `nohup` and
   for a background job of a script.
 - `kb check` lists every result first, then the output of the failed checks. A FILE that is
   neither in the work tree nor at `HEAD` is `NOT_FOUND`; deleted files are skipped with a
