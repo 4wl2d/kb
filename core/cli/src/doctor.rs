@@ -32,8 +32,8 @@ use crate::source::{SourceTree, WorkingTreeSource};
 use crate::util::PathExt;
 use crate::validate::validate_corpus;
 use crate::versions::{
-    BUILD_FINGERPRINT, CompiledVersions, ENGINE_VERSION, MANIFEST_PATH, ReleaseManifest,
-    check_snapshot_compat, snapshot_hint,
+    BUILD_FINGERPRINT, CompiledVersions, ENGINE_VERSION, MANIFEST_PATH, PARTIAL_SOURCES_HINT,
+    ReleaseManifest, check_snapshot_compat, snapshot_hint,
 };
 
 /// Outcome of one check.
@@ -378,7 +378,7 @@ fn check_runtime(env: &Env) -> Check {
                 "the checkout's engine sources are incomplete, so kb {ENGINE_VERSION} serves it by the versions in {MANIFEST_PATH} alone"
             ),
         )
-        .hint("restore the engine sources from the upstream revision, or remove them all (core/cli, Cargo.toml, Cargo.lock, rust-toolchain.toml)")
+        .hint(PARTIAL_SOURCES_HINT)
         .details(details),
         Err(_) => Check::ok(
             "runtime",

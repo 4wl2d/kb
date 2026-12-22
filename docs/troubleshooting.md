@@ -417,12 +417,15 @@ and exits with verify's code.
 * **Cause**: a runtime binary was started directly for a checkout whose engine it is not (engine
   selection never does that), or a kbw-era runtime built from other sources. In a KB checkout
   without engine sources: the installed `kb` has other contract versions than its
-  `core/release.toml`.
+  `core/release.toml`. In a checkout with only part of them: the installed `kb` is another
+  engine version, and no runtime can be built for the checkout.
 * **Fix**: run plain `kb`, which selects the engine built from the checkout's own engine
   sources; `kb engine info` shows which runtime serves it. If that runtime is missing, `kb`
   says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)). For a checkout without
   engine sources update kb (`kb self update`) when it is the older one, else update
-  `core/release.toml`, `core/templates` and `core/skills` together through review.
+  `core/release.toml`, `core/templates` and `core/skills` together through review. Restore
+  partial engine sources from the upstream revision, or remove them all (`core/cli`,
+  `core/providers`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`).
 
 ## UPDATE_CONFLICT and UPDATE_FAILED
 

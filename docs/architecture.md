@@ -613,7 +613,9 @@ invocation first selects the engine that reads the checkout:
   error, which ends a runtime that is only a script calling `kb`.
 * **Checkouts without engine sources** hold the project layer (`project/`, `.gitignore`),
   `core/release.toml`, `core/templates` and `core/skills`, but no `core/cli`, `Cargo.toml`,
-  `Cargo.lock` or `rust-toolchain.toml`. They have no fingerprint and no runtime: the
+  `Cargo.lock` or `rust-toolchain.toml`. What decides is that `core/cli/Cargo.toml`,
+  `core/cli/src/lib.rs` and `core/cli/src/main.rs` are all missing: a directory left behind
+  with ignored files is no engine. They have no fingerprint and no runtime: the
   installed `kb` serves them in-process, and they pin it only by the versions in
   `core/release.toml`. The contract versions (`document_schema`, `protocol`, `index_schema`,
   `skill_protocol`) must equal the running engine's, or every command fails with

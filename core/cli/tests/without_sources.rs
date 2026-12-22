@@ -204,6 +204,27 @@ fn engine_commands_explain_a_checkout_without_engine_sources() {
     assert_eq!(v["result"]["checkout"]["runtime"]["status"], "incompatible");
 }
 
+/// What is left of the engine decides, not an empty directory; some of its sources without
+/// the rest cannot be built, and the hint says how to get out of that.
+#[test]
+fn leftovers_are_no_engine_sources_and_partial_ones_are_explained() {
+    let w = World::new();
+    write(&w.kb.join("core/cli/src/.DS_Store"), "ignored\n");
+    w.run(&["tools"], 0);
+    let v = w.run(&["engine", "info"], 0);
+    assert_eq!(v["result"]["checkout"]["pinned_by"], "manifest", "{v:#}");
+
+    write(&w.kb.join("core/cli/src/lib.rs"), "// engine\n");
+    let v = w.run(&["tools"], 50);
+    assert_eq!(v["error"]["code"], "RUNTIME_INCOMPATIBLE");
+    assert!(hint(&v).contains("remove them all"), "{v:#}");
+    for command in ["info", "bootstrap"] {
+        let v = w.run(&["engine", command], 11);
+        assert_eq!(v["error"]["code"], "CONFIG_INVALID");
+        assert!(hint(&v).contains("remove them all"), "{v:#}");
+    }
+}
+
 #[test]
 fn missing_templates_and_skills_are_named_with_a_way_to_get_them() {
     let w = World::new();
