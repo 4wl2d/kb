@@ -28,6 +28,8 @@ pub const EXCERPT_LINES: usize = 80;
 const EXCERPT_COLUMNS: usize = 300;
 pub const MAX_NOTES: usize = 3;
 pub const MAX_NEXT: usize = 3;
+/// Kind of the item that stands between output lines and says how many are left out there.
+pub const OMITTED: &str = "omitted";
 
 /// Who produced (part of) an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -60,7 +62,8 @@ pub struct Excerpt {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Item {
     /// What the fact is: `definition`, `caller`, `affected`, `match`, `feature`, `purpose`,
-    /// `invariant`, `contract`, `entry`, `limit`, `gap`, `check`, `output`, `tool`, `route`.
+    /// `invariant`, `contract`, `entry`, `limit`, `gap`, `check`, `output`, `stderr`,
+    /// [`OMITTED`], `tool`, `route`.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -81,6 +84,9 @@ pub struct Item {
     /// The bytes of `detail` that a search matched: a line cut for display keeps them.
     #[serde(skip)]
     pub focus: Option<(usize, usize)>,
+    /// `detail` is a line a program printed: its indentation carries meaning.
+    #[serde(skip)]
+    pub verbatim: bool,
 }
 
 impl Item {
@@ -121,6 +127,10 @@ impl Item {
         self.confidence = Some(c.into());
         self
     }
+    pub fn verbatim(mut self) -> Item {
+        self.verbatim = true;
+        self
+    }
 }
 
 /// A bounded answer. Build it with every item found, then call [`Answer::bound`].
@@ -135,9 +145,13 @@ pub struct Answer {
     /// Source lines of the located code, when the command attaches them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<Excerpt>,
-    /// Items found before bounding.
+    /// Items found before bounding; set it beforehand when `items` is already a selection.
     pub total: usize,
     pub truncated: bool,
+    /// Name and path of the file with the full output of a command. The path differs from
+    /// call to call, so the text names it and JSON has it in `meta.logs`.
+    #[serde(skip)]
+    pub logs: Vec<(String, String)>,
     /// More were found than `total` counts.
     #[serde(skip)]
     pub at_least: bool,
@@ -160,6 +174,7 @@ impl Answer {
             truncated: false,
             at_least: false,
             ranked: false,
+            logs: Vec::new(),
         }
     }
 
@@ -186,15 +201,25 @@ impl Answer {
     /// Keep what fits in `lines` text lines. Notes beyond [`MAX_NOTES`] and follow-ups
     /// beyond [`MAX_NEXT`] are dropped; items are kept in their given (priority) order.
     pub fn bound(mut self, lines: usize) -> Answer {
-        let lines = lines.clamp(MIN_LINES, MAX_LINES);
         self.notes.truncate(MAX_NOTES);
         self.next.truncate(MAX_NEXT);
-        self.total = self.items.len();
-        let fixed = 2 + self.notes.len() + usize::from(!self.next.is_empty());
-        let room = lines.saturating_sub(fixed);
-        self.truncated = self.items.len() > room;
-        self.items.truncate(room);
+        self.total = self.total.max(self.items.len());
+        self.items.truncate(self.room(lines));
+        self.truncated = self.shown() < self.total;
         self
+    }
+
+    /// Items that fit in `lines` text lines next to what the answer already holds.
+    pub fn room(&self, lines: usize) -> usize {
+        let fixed = 2
+            + self.notes.len().min(MAX_NOTES)
+            + usize::from(!self.next.is_empty())
+            + self.logs.len();
+        lines.clamp(MIN_LINES, MAX_LINES).saturating_sub(fixed)
+    }
+
+    fn shown(&self) -> usize {
+        self.items.iter().filter(|i| i.kind != OMITTED).count()
     }
 
     pub fn to_json(&self) -> Value {
@@ -204,7 +229,7 @@ impl Answer {
             "subject": self.subject,
             "sources": self.sources,
             "items": self.items,
-            "shown": self.items.len(),
+            "shown": self.shown(),
             "total": self.total,
             "truncated": self.truncated,
             "notes": self.notes,
@@ -307,8 +332,11 @@ impl Answer {
                 MAX_COLUMNS,
             ));
         }
+        for (name, path) in &self.logs {
+            out.push(format!("full output of {name}: {path}"));
+        }
         let more = if self.at_least { "+" } else { "" };
-        let mut footer = format!("-- {} of {}{more}", self.items.len(), self.total);
+        let mut footer = format!("-- {} of {}{more}", self.shown(), self.total);
         if self.truncated {
             footer.push_str(" (truncated; --lines widens the bound)");
         }
@@ -363,8 +391,12 @@ fn render_item(item: &Item, tag_source: bool, repeat_path: bool) -> String {
         .map(|p| p.chars().count() + 2)
         .sum();
     let room = MAX_COLUMNS.saturating_sub(around).max(DETAIL_ROOM);
-    let line = single_line(d);
     // The match, in the line as shown: runs of white space before it are one space there.
+    let line = if item.verbatim {
+        d.to_string()
+    } else {
+        single_line(d)
+    };
     let shown = |byte: usize| {
         let before = &d[..byte];
         let gap = usize::from(before.ends_with(char::is_whitespace) && !before.trim().is_empty());

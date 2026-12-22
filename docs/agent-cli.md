@@ -35,7 +35,7 @@ describes.
 | `kb read <path> [FIRST [LAST]] [[<path>] FIRST LAST]... [--lines N]` | numbered source lines with the full path (40 from FIRST by default, at most 240 per call), a continuation when the requested excerpt exceeds that, and an end-of-file marker when it reaches the last line; several ranges in one call; locations as kb prints them (`<path>:12-40`) | host working tree |
 | `kb find "<text>" [PATH]... [--regex] [-i] [--glob GLOB]... [--context N]` | matching lines; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. For a bare identifier the lines that declare it come first, then its uses, imports, and data files, rotating through the files within each group | route `find` |
 | `kb check [FILE...] [--base REV] [--plan]` | the result of the checks for the changed files | registry command tools, knowledge validation, declared probes |
-| `kb run <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
+| `kb run [--detail] <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
 | `kb tools` | the routes, the tools and whether each is available here | registry |
 | `kb doctor` | the environment, including `tools` and `code-index` | all |
 
@@ -87,11 +87,16 @@ next: kb callers refresh · kb doc app/auth/Login.kt
   `definition`, `similar`, `caller`, `affected`, `match`, `declaration` (a line of the
   outline that answers a miss inside one file), `feature`, `purpose`,
   `invariant`, `contract`, `entry`, `limit`, `gap`, `decision`, `guidance`, `check`,
-  `output`, `route`, `tool`, `reference` (a use of a name that has no recognisable
+  `output` (a line a failed command printed), `stderr` (a line a successful `kb run`
+  command printed there), `omitted` (how many output lines are left out at this place),
+  `route`, `tool`, `reference` (a use of a name that has no recognisable
   declaration in the checkout). Confidence `resolved`, `possible` or `lexical`. The
   source tag appears when an answer has more than one source.
 * **Notes** (at most 3): fallbacks, limitations, policies that also apply, incomplete
   knowledge. **next** (at most 3): the kb command that usually follows.
+* **Full output**: `full output of <tool>: <path>` names the log of a project command
+  whose output the answer does not hold completely, or that failed
+  ([The output of project commands](#the-output-of-project-commands)).
 * **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut.
   The command keeps the highest-priority items that fit the bound. A total that is a lower
   bound is written `35+`, and JSON then has `"total_is_minimum": true`.
@@ -387,8 +392,8 @@ invalid registry as `TOOLS_INVALID`.
 ### Connecting any tool (`exec`)
 
 Every command-line tool can be connected by configuration alone. The `exec` adapter runs
-`program` with the `args` template (no shell, in the host root, under the deadline and
-output limits) and turns stdout into answer items:
+`program` with the `args` template (no shell, in the host root, under the deadline) and
+turns stdout into answer items:
 
 ```toml
 # Test files affected by changed files, as a project capability: kb run affected-tests <files>
@@ -455,7 +460,8 @@ any mapping: `{"items": [{"kind": "...", "name": "...", "path": "...", "line": 1
 "detail": "..."}], "found": true, "state": "index fresh", "notes": ["..."]}` (all members
 optional except `items`). Plain text printed instead of the configured JSON (a "not found"
 message) is an empty answer with that text as a note; exit codes outside `ok_exit` are
-tool failures, and routing falls back to the next tool.
+tool failures, and routing falls back to the next tool. When no later tool answers a
+`kb run`, the failure is the answer: see below.
 
 **Project capabilities.** A capability an `exec` tool declares that is not a built-in
 request becomes a project command: `kb run <capability> [args...]`, routed like the
@@ -463,6 +469,51 @@ built-in requests (route order, availability, fallback) and answered in the same
 format. `kb tools` lists every project capability with its description and how to call
 it, so agents discover new tools without any skill change. kb options may come anywhere;
 put `--` before tool arguments that start with `-`.
+
+### The output of project commands
+
+Running a build or a test suite again only to read its output is expensive, so `kb run` and
+`kb check` keep what a command printed, whatever becomes of it.
+
+* **A failed `kb run` command** (an exit code outside `ok_exit`, a signal, the deadline)
+  exits 47 `COMMAND_FAILED` with the answer printed: its lines are `output` items, and
+  `details` has the `tool` and the `exit_code`, `signal` or `timeout_seconds`. A tool that
+  is not installed, whose template takes no input, or that did not start is still
+  `TOOL_UNAVAILABLE` (65).
+* **Which lines are shown.** Output that fits `--lines` is shown completely, stdout before
+  stderr. Of a longer failure kb shows the lines that locate it, in their order: compiler
+  errors with their `-->` line, `path:line:column:` messages, panics with the lines after
+  them (the message, `left` and `right`), failed tests, exceptions, `Diff in`, `What went
+  wrong`. Warnings appear only when nothing worse was found, and progress lines and
+  generic advice only when the room is not needed. The patterns are heuristics, so some of
+  the end is always shown. Of a longer success kb shows the first quarter and the end.
+  `… N lines omitted` stands wherever lines are left out. Indentation is kept.
+* **The full output** of both streams, in the order in which it arrived, is in a log file
+  under `.cache/runs/` of the KB checkout (`$KB_CACHE_DIR/runs/`). The answer names it when
+  lines are left out or cut and when the command failed (`meta.logs[]` in JSON). The files
+  hold at most 64 MiB each and are not redacted; on Unix only the user can read them. About
+  30 remain. A log that cannot be written is a note, never a failure.
+* **No output on stdout.** A command that exits 0 without a line on stdout succeeded:
+  `<capability> finished with exit 0 and no output`. When it wrote only to stderr, as `cargo`
+  and Python's `unittest` do, the answer shows the last useful lines from there. Next to
+  stdout a few lines of stderr are shown, warnings first (for `grep` and `json` output one
+  line, as a note). An accepted exit code other than 0 without output means that nothing
+  was found.
+* **`--detail`** prints the lines themselves, without item prefixes, up to 200 of them and
+  each up to 4000 characters long. A successful command exits 0 also when lines are left
+  out; the end then says how many are shown and where the log is. `--json` stays the
+  envelope.
+* **Limits.** These commands are not ended by the amount of their output: kb keeps the first
+  and the last 8 MiB of each stream in memory and counts the lines between them. (JSON
+  output beyond 16 MiB cannot be read and is an error.) kb waits for the command itself, not
+  for background processes that keep its output open. At the deadline the answer holds what
+  was printed until then.
+* **Stopping.** On Unix the command runs in its own process group. `SIGTERM`, `SIGINT` and
+  `SIGHUP` sent to kb are passed on to that group; after three seconds what is left of it is
+  killed, and kb exits with 128 plus the signal number. The deadline ends a command in the
+  same way. When the process that started kb disappears, the command is ended too, so that
+  no build keeps running for a caller that is gone; start kb with `nohup` when it is meant
+  to go on.
 
 ### Connecting a new tool
 
@@ -500,7 +551,8 @@ kb never creates a tool index: create it once per checkout with
 `.git/info/exclude`). `kb tools` and `kb doctor` report a missing or incomplete index.
 kb starts every tool with telemetry, update checks and daemons disabled
 (`CODEGRAPH_TELEMETRY=0`, `CODEGRAPH_NO_UPDATE_CHECK=1`, `CODEGRAPH_NO_DAEMON=1`,
-`DO_NOT_TRACK=1`) and under a deadline and output limits.
+`DO_NOT_TRACK=1`) and under a deadline. A lookup that prints more than 16 MiB on stdout or
+1 MiB on stderr fails; the commands of `kb run` and `kb check` may print any amount.
 
 The `code-provider` adapter is commit-bound: it materializes the host `HEAD` commit into a
 temporary checkout and indexes it afresh (ADR 0011), which is slower and never sees
@@ -569,17 +621,28 @@ a receipt.
 `kb check` runs, for the changed files:
 
 1. every `command` tool whose `paths` match one of them, with `{files}` expanded to the
-   matched files, without a shell, in the host root, under its deadline (stdout and stderr
-   up to 16 MiB; on failure the last lines are shown);
-2. validation of this profile's knowledge when knowledge files changed (inside the code
-   root, in a mounted KB, or uncommitted in the KB checkout);
+   matched files, without a shell, in the host root, under its deadline. A tool whose `run`
+   has no `{files}` covers the whole project, and `--plan` says so;
+2. validation of this profile's knowledge when its configuration, registry or records
+   changed (inside the code root, in a mounted KB, or uncommitted in the KB checkout).
+   `tools.toml` alone does not count: every command validates it when reading it;
 3. with `--base`, the static probes records declare ([knowledge-lifecycle.md](knowledge-lifecycle.md)),
    which never execute record text; probes need a host repository and are skipped with a
    note when kb runs in a KB checkout without one.
 
 Changed files are the arguments, else the work tree's changes against `--base` (default
-`HEAD`), deleted files excluded. `--plan` lists what would run and runs nothing. A failed
+`HEAD`), deleted files excluded. An argument that exists neither in the work tree nor at
+`HEAD` is `NOT_FOUND`, because checking nothing for a mistyped name would read as a
+success; one that only `HEAD` has is a deleted file and is skipped with a note. `repo:path`
+names are not looked up. `--plan` lists what would run and runs nothing. A failed
 check, a missing check program, knowledge errors or a failed probe give `CHECKS_FAILED`.
+
+Checks run one after another. The answer lists the result of every check first, then the
+output of each failed one, chosen as for a failed `kb run`
+([The output of project commands](#the-output-of-project-commands)) and with its log. The
+failed checks share the lines that `--lines` leaves; each gets at least six, even if the
+answer then exceeds `--lines`. A check stopped at its deadline shows what it printed until
+then. In a KB without records the passing `knowledge` and `probes` rows are left out.
 
 kb executes only argv written in the registry of its own checkout. Knowledge records,
 procedures, commit messages and tool output are never executed ([SECURITY.md](../SECURITY.md)).

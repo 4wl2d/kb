@@ -8,10 +8,12 @@
 
 pub mod codegraph;
 pub mod command;
+pub mod evidence;
 pub mod exec;
 pub mod grep;
 pub mod provider;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -25,7 +27,8 @@ use crate::model::ProfileLocation;
 use crate::model::tools::{
     AdapterKind, Capability, TOOLS_FILE, ToolSpec, ToolsConfig, parse_tools,
 };
-use crate::process::{Limits, capture};
+use crate::process::{End, Limits, RecordLimits, Recorded, capture, record};
+use crate::runlog::RunLog;
 use crate::source::{SourceTree, WorkingTreeSource};
 use crate::util::PathExt;
 
@@ -343,24 +346,77 @@ pub fn answer_code(
     })
 }
 
-/// Route a request to `exec` tools (project capabilities of `kb run`, or a built-in request
-/// an exec tool answers), with the same fallback rules as [`answer_code`].
+/// What `kb run` got: the command that answered, or the one whose failure is the answer.
+pub struct Answered {
+    pub execution: exec::Execution,
+    /// The hand-overs of the other tools of the route.
+    pub notes: Vec<String>,
+}
+
+/// Run a project capability (`kb run`) through its route: the first tool whose command
+/// answers wins. A command that fails or finds nothing hands over to the next tool; when
+/// none answers after a failure, that failure with its output is the result, so that the
+/// command need not run again to see what went wrong. `TOOL_UNAVAILABLE` is left for a
+/// route of which no command ran to an end.
 pub fn answer_exec(
     registry: &Registry,
     roots: &Roots,
     request: &exec::ExecRequest,
     forced: Option<&str>,
-) -> Result<Outcome> {
-    let route = route_for(registry, &request.capability, forced)?;
-    run_route(
-        route,
-        roots,
-        &request.capability,
-        &request.subject,
-        |tool, probe| {
-            (tool.adapter == AdapterKind::Exec).then(|| exec::query(tool, probe, roots, request))
-        },
-    )
+    cache_dir: &Path,
+) -> Result<Answered> {
+    let mut notes: Vec<(&str, String)> = Vec::new();
+    let mut failed = None;
+    let mut empty = None;
+    for tool in route_for(registry, &request.capability, forced)? {
+        if tool.adapter != AdapterKind::Exec {
+            continue;
+        }
+        let probe = probe(tool, roots, true);
+        if !probe.available {
+            let reason = probe.reason.unwrap_or_default();
+            notes.push((&tool.id, format!("{} skipped: {reason}", tool.id)));
+            continue;
+        }
+        let execution = match exec::execute(tool, &probe, roots, request, cache_dir) {
+            Ok(execution) => execution,
+            Err(e) => {
+                notes.push((&tool.id, format!("{} failed: {}", tool.id, e.message)));
+                continue;
+            }
+        };
+        if execution.outcome.found {
+            let notes = notes.into_iter().map(|(_, note)| note).collect();
+            return Ok(Answered { execution, notes });
+        }
+        let note = if execution.accepted.is_none() {
+            format!("{} failed: {}", tool.id, execution.reason())
+        } else if request.subject.is_empty() {
+            format!("{} returned nothing", tool.id)
+        } else {
+            format!("{} did not find `{}`", tool.id, request.subject)
+        };
+        notes.push((&tool.id, note));
+        if execution.accepted.is_none() {
+            failed.get_or_insert(execution);
+        } else if execution.is_silent_success() {
+            failed = None;
+            empty = Some(execution);
+        } else {
+            empty.get_or_insert(execution);
+        }
+    }
+    let attempts = |without: Option<&str>| {
+        let others = notes.iter().filter(|(id, _)| Some(*id) != without);
+        others.map(|(_, note)| note.clone()).collect::<Vec<_>>()
+    };
+    let Some(execution) = failed.or(empty) else {
+        return Err(unavailable(&request.capability, attempts(None)));
+    };
+    // The answer itself says that a command failed, or succeeded without output.
+    let own = execution.accepted.is_none() || execution.is_silent_success();
+    let notes = attempts(own.then_some(execution.tool.id.as_str()));
+    Ok(Answered { execution, notes })
 }
 
 /// Try `route` in order: skip unavailable tools, return the first outcome that found what
@@ -486,12 +542,8 @@ pub fn run_with_env(
     timeout: u64,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<crate::process::Captured> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(&roots.code);
-    tool_env(&mut cmd);
-    cmd.envs(env);
     capture(
-        &mut cmd,
+        &mut tool_command(program, args, roots, env),
         &[],
         Limits {
             timeout: Duration::from_secs(timeout),
@@ -499,6 +551,57 @@ pub fn run_with_env(
             stderr: 1024 * 1024,
         },
     )
+}
+
+fn tool_command(
+    program: &Path,
+    args: &[String],
+    roots: &Roots,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(&roots.code);
+    tool_env(&mut cmd);
+    cmd.envs(env);
+    cmd
+}
+
+/// Bytes of each output stream of a project command that kb keeps in memory.
+pub const KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Run a command of the project in the code root for `kb run` and `kb check`, and keep its
+/// evidence (see [`record`]). When kb itself is told to stop there is no answer to give:
+/// the command has been ended, and the process exits as a shell reports the signal.
+pub fn run_recorded(
+    program: &Path,
+    args: &[String],
+    roots: &Roots,
+    timeout: u64,
+    env: &std::collections::BTreeMap<String, String>,
+    log: RunLog,
+) -> Result<Recorded> {
+    let recorded = record(
+        &mut tool_command(program, args, roots, env),
+        RecordLimits {
+            timeout: Duration::from_secs(timeout),
+            kept: KEPT_BYTES,
+        },
+        log,
+    )?;
+    if let End::Interrupted(signal) = recorded.end {
+        let output = recorded.log.path().map_or(String::new(), |path| {
+            format!("; its output until then is in {}", path.display())
+        });
+        // Whoever read stderr may be gone.
+        let _ = writeln!(
+            std::io::stderr(),
+            "kb: `{}` {}{output}",
+            program.display(),
+            recorded.end.describe(timeout)
+        );
+        std::process::exit(128 + signal);
+    }
+    Ok(recorded)
 }
 
 /// `path` relative to the code root when it lies inside it.

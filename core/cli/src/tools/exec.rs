@@ -3,7 +3,8 @@
 //! The registry gives the argv template (`args`, placeholders [`EXEC_PLACEHOLDERS`]), the
 //! exit codes that mean success (`ok_exit`), the environment (`env`) and how stdout becomes
 //! answer items (`output`: `lines`, `grep` or `json` with `items`/`fields`/`strings`).
-//! The program runs without a shell, in the code root, under its deadline and output limits.
+//! The program runs without a shell, in the code root, under its deadline; a lookup
+//! ([`query`]) also under output limits, a project command ([`execute`]) not.
 //! A tool may also print the native item protocol directly: a JSON object
 //! `{"items": [{kind?, name?, path?, line?, end_line?, detail?, confidence?}], "found"?,
 //! "state"?, "notes"?}`, which `output = "json"` reads without any mapping.
@@ -15,10 +16,12 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Outcome, Probe, Roots, ToolSpec, rel_to_code, run_with_env};
+use super::{Outcome, Probe, Roots, ToolSpec, rel_to_code, run_recorded, run_with_env};
 use crate::answer::{Item, Source};
 use crate::error::{KbError, Result};
 use crate::model::tools::{ItemField, OutputFormat, placeholders};
+use crate::process::{End, Recorded};
+use crate::runlog::RunLog;
 
 /// Items read from one tool output at most; more are dropped with a note.
 pub const MAX_ITEMS: usize = 10_000;
@@ -146,7 +149,116 @@ pub fn query(tool: &ToolSpec, probe: &Probe, roots: &Roots, req: &ExecRequest) -
             &out.stderr,
         )));
     }
-    let mut outcome = Outcome::new(Source {
+    read_items(tool, probe, roots, req, &out.stdout)
+}
+
+/// A project capability's command (`kb run`) and what became of it.
+#[derive(Debug)]
+pub struct Execution {
+    pub tool: ToolSpec,
+    /// The source of the answer and, for the `grep` and `json` formats, its items.
+    pub outcome: Outcome,
+    pub recorded: Recorded,
+    /// The exit code, when `ok_exit` lists it.
+    pub accepted: Option<i32>,
+    /// The `prepare` step ended the request; the command itself did not run.
+    pub preparing: bool,
+}
+
+impl Execution {
+    /// Exit code 0 without a line on stdout: a formatter, a build. A silent exit with another
+    /// accepted code means that nothing was found.
+    pub fn is_silent_success(&self) -> bool {
+        self.accepted == Some(0) && self.recorded.stdout.lines() == 0
+    }
+
+    /// `exited 101`, `was killed by signal 9` or `exceeded its deadline of 60 s and was
+    /// stopped`.
+    pub fn verdict(&self) -> String {
+        let step = if self.preparing { "prepare step " } else { "" };
+        format!("{step}{}", self.recorded.end.describe(self.tool.timeout()))
+    }
+
+    /// [`Execution::verdict`] with the line of stderr that explains an exit code.
+    pub fn reason(&self) -> String {
+        match self.recorded.end {
+            End::Exited(code) if !self.preparing => {
+                exit_reason(code, &self.recorded.stderr.kept().0)
+            }
+            _ => self.verdict(),
+        }
+    }
+}
+
+/// Run the tool of a project capability and keep what it printed, whatever its exit code.
+/// An error means that no command ran to an end: a template that cannot carry the input, a
+/// program that does not start, or output the configured format cannot be read from.
+pub fn execute(
+    tool: &ToolSpec,
+    probe: &Probe,
+    roots: &Roots,
+    req: &ExecRequest,
+    cache_dir: &Path,
+) -> Result<Execution> {
+    let program = Path::new(probe.program.as_deref().unwrap_or_default());
+    let argv = expand(tool, roots, req)?;
+    let execution = |recorded: Recorded, preparing: bool| Execution {
+        tool: tool.clone(),
+        outcome: Outcome::new(source(tool, probe)),
+        accepted: match recorded.end {
+            End::Exited(code) if !preparing && tool.ok_exit().contains(&code) => Some(code),
+            _ => None,
+        },
+        recorded,
+        preparing,
+    };
+    let mut log = RunLog::new(cache_dir, &tool.id);
+    if !tool.prepare.is_empty() {
+        let prepare = expand_template(tool, &tool.prepare, roots, req, false)?;
+        let recorded = run_recorded(program, &prepare, roots, tool.timeout(), &tool.env, log)?;
+        if recorded.end != End::Exited(0) {
+            return Ok(execution(recorded, true));
+        }
+        log = recorded.log;
+    }
+    let recorded = run_recorded(program, &argv, roots, tool.timeout(), &tool.env, log)?;
+    let mut execution = execution(recorded, false);
+    if execution.accepted.is_none() {
+        return Ok(execution);
+    }
+    let stdout = &execution.recorded.stdout;
+    let format = tool.output.unwrap_or_default();
+    // For `lines` the command chooses which to show: it knows the room.
+    execution.outcome.found = format == OutputFormat::Lines && stdout.lines() > 0;
+    if format == OutputFormat::Lines || stdout.lines() == 0 {
+        return Ok(execution);
+    }
+    let limit = super::KEPT_BYTES / 1024 / 1024;
+    let (head, tail) = stdout.kept();
+    if tail.is_some() && format == OutputFormat::Json {
+        return Err(KbError::invalid_input(format!(
+            "it printed more than {limit} MiB of JSON, which kb does not read{}",
+            execution
+                .recorded
+                .log
+                .path()
+                .map_or(String::new(), |p| format!(
+                    "; the output is in {}",
+                    p.display()
+                ))
+        )));
+    }
+    execution.outcome = read_items(tool, probe, roots, req, &head)?;
+    if tail.is_some() {
+        execution.outcome.notes.push(format!(
+            "stdout exceeded {limit} MiB; only its beginning was read"
+        ));
+    }
+    Ok(execution)
+}
+
+fn source(tool: &ToolSpec, probe: &Probe) -> Source {
+    Source {
         id: tool.id.clone(),
         adapter: "exec".into(),
         version: probe.version.clone(),
@@ -155,12 +267,27 @@ pub fn query(tool: &ToolSpec, probe: &Probe, roots: &Roots, req: &ExecRequest) -
         } else {
             "working tree, prepared".into()
         },
-    });
-    let kind = tool
-        .kind
+    }
+}
+
+/// The item kind of the tool's answers to `capability`.
+pub fn item_kind(tool: &ToolSpec, capability: &str) -> String {
+    tool.kind
         .clone()
-        .unwrap_or_else(|| default_kind(&req.capability).to_string());
-    let stdout = String::from_utf8_lossy(&out.stdout);
+        .unwrap_or_else(|| default_kind(capability).to_string())
+}
+
+/// Turn the complete stdout of a successful run into items, as `output` configures.
+fn read_items(
+    tool: &ToolSpec,
+    probe: &Probe,
+    roots: &Roots,
+    req: &ExecRequest,
+    stdout: &[u8],
+) -> Result<Outcome> {
+    let mut outcome = Outcome::new(source(tool, probe));
+    let kind = item_kind(tool, &req.capability);
+    let stdout = String::from_utf8_lossy(stdout);
     let mut items = match tool.output.unwrap_or_default() {
         OutputFormat::Lines => stdout
             .lines()

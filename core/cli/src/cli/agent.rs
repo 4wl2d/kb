@@ -4,9 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::json;
+
 use super::Ctx;
 use super::session::{Options, Session};
-use crate::answer::{Answer, DEFAULT_LINES, Item, MAX_LINES, Source};
+use crate::answer::{Answer, DEFAULT_LINES, Item, MAX_LINES, MAX_NOTES, Source};
 use crate::context::{self, ContextRequest, Tier, UnitBody};
 use crate::error::{ErrorCode, KbError, Result};
 use crate::host::{self, HostContext};
@@ -68,6 +70,13 @@ pub fn lines(requested: Option<u64>) -> usize {
     requested.map_or(DEFAULT_LINES, |n| n.min(MAX_LINES as u64) as usize)
 }
 
+/// Items that [`output`] will keep of `answer` as it stands.
+pub fn room(answer: &Answer, requested: Option<u64>) -> usize {
+    let lines = lines(requested);
+    let capped = requested.is_some_and(|n| n > lines as u64) && answer.notes.len() < MAX_NOTES;
+    answer.room(lines).saturating_sub(usize::from(capped))
+}
+
 /// Bound and render an answer; `failure` keeps the printed result (like `CONTEXT_INCOMPLETE`).
 pub fn output(
     mut answer: Answer,
@@ -82,6 +91,11 @@ pub fn output(
     }
     let answer = answer.bound(lines);
     let mut out = CommandOutput::new(answer.to_json(), answer.render());
+    if !answer.logs.is_empty() {
+        let log = |(name, path): &(String, String)| json!({ "name": name, "path": path });
+        let logs = answer.logs.iter().map(log).collect();
+        out.meta.insert("logs".into(), logs);
+    }
     if let Some(f) = failure {
         out = out.with_failure(f);
     }

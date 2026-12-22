@@ -1019,7 +1019,8 @@ pub struct ReadArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct CheckArgs {
-    /// Changed files (code-root-relative); default: the work tree's changes against --base
+    /// Changed files, each in the work tree or deleted since HEAD; default: the work tree's
+    /// changes against --base
     #[arg(value_name = "FILE")]
     pub files: Vec<String>,
     /// Base revision for the changed files (default HEAD); also runs declared probes
@@ -1044,6 +1045,10 @@ pub struct ToolsArgs {
 pub struct RunArgs {
     #[command(flatten)]
     pub answer: AnswerArgs,
+    /// Print the output lines themselves, up to 200 and without item prefixes; long lines
+    /// are not cut at the width of an answer
+    #[arg(long)]
+    pub detail: bool,
     /// Project capability declared by an exec tool in tools.toml (listed by `kb tools`)
     #[arg(value_name = "CAPABILITY")]
     pub capability: String,

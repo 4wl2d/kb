@@ -90,7 +90,9 @@ next: <suggested kb command>
   `callers` call sites; import lines (`import`, `package`, `use`, `using`, `#include`,
   `from x import y`) are listed, not shown. Excerpts are headed by their path, a single
   one unless every item shown is in its file. Cite them as printed; read only the rest.
-- Exit 0 is success; 16 `NOT_FOUND` (the answer is still printed); 46 `CHECKS_FAILED`;
+- Exit 0 is success; 16 `NOT_FOUND` (the answer is still printed); 46 `CHECKS_FAILED`
+  and 47 `COMMAND_FAILED` (`run`) show the lines that locate the failure and name a log
+  with the full output: read it instead of running the command again;
   65 `TOOL_UNAVAILABLE` (see `{{kb}} tools`, then read the source directly); 30 incomplete
   context. All codes: `references/recovery.md`.
 

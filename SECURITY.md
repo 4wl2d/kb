@@ -45,7 +45,9 @@ so reporters see the downstream policy. On hosts without that convention, link
   and `kb sym`, `callers`, `impact`, `find` and `kb run` run the routed tools (`exec` tools
   with their `args` template and `prepare` step) of the tool registry `<profile>/tools.toml` (`project/tools.toml`, or
   `core/maintainer-knowledge/tools.toml` for the maintainer profile): without a shell, in
-  the host repository, under a deadline and output limits. The registry is read only from
+  the host repository, under a deadline. What the commands of `kb run` and `kb check` print
+  is kept unredacted in files under `.cache/runs/` (on Unix only the user can read them);
+  the output lines that an answer shows are redacted. The registry is read only from
   the working tree of the KB checkout that supplies the engine, never from a fetched
   snapshot. It is trusted configuration and is reviewed like engine code: a malicious
   registry is equivalent to a malicious engine checkout, the same trust root as the `kb`

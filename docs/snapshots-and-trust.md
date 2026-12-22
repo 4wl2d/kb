@@ -219,6 +219,7 @@ KB repository is written. `kb sync` states this and checks it:
   index/<profile>.sqlite.lock             lock for index initialization and recovery
   index/<profile>.sqlite.corrupt-<pid>-<nanos>   damaged index kept for inspection
   wt-stat-<profile>.json                  working-tree stat cache
+  runs/<time>-<pid>-<n>-<tool>.log        full output of kb run and kb check commands (private, 30 kept)
 <KB root>/.cache/engine-stamp              warm-path stamp of the engine fingerprint (engine runtimes
                                           live in the per-user store: `kb engine info`)
 ```

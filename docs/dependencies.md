@@ -17,7 +17,7 @@ cargo metadata --format-version 1 --locked | jq '.packages[] | {name, version, l
 | clap | command-line parsing (rejects unknown arguments) |
 | globset | path globs for selectors and registries |
 | regex | bounded declarative verification patterns |
-| libc (Unix) | terminate only the owned subprocess group on a deadline/output failure |
+| libc (Unix) | end only the owned subprocess group on a deadline or output failure, and pass signals on to it |
 | rusqlite (feature `bundled`) | embedded SQLite with FTS5 for the derived index |
 | schemars | JSON Schema generation from the Rust model |
 | semver | version applicability of records |

@@ -48,7 +48,7 @@ core/providers/           optional out-of-process ast-index / CodeGraph referenc
 core/eval/                optional isolated, preregistered agent replay kit
 core/release.toml         bootstrap/compatibility manifest (line-parseable)
 project/                  project-owned knowledge (created by `kb init`)
-.cache/                   generated (engine stamp, git mirror, SQLite index, Cargo builds); git-ignored
+.cache/                   generated (engine stamp, git mirror, SQLite index, command logs, Cargo builds); git-ignored
 ```
 
 After `kb init --apply`:
@@ -556,7 +556,8 @@ invalid records are `validate` diagnostics and the context reason `SNAPSHOT_INVA
 (`FRESHNESS_UNVERIFIED`=20, `UPDATE_REQUIRED`=21, `SNAPSHOT_NOT_FOUND`=22,
 `SKILL_OUTDATED`=23); 30–39 context (`CONTEXT_INCOMPLETE`=30, `CONTEXT_BUDGET_EXCEEDED`=31);
 40–49 checks (`VALIDATION_FAILED`=40, `ROUTING_TESTS_FAILED`=41, `DRIFT_DETECTED`=42,
-`ENGINE_DIVERGED`=43, `IMPACT_UNACKNOWLEDGED`=44, `CONFLICT`=45, `CHECKS_FAILED`=46); 50–59 runtime/update
+`ENGINE_DIVERGED`=43, `IMPACT_UNACKNOWLEDGED`=44, `CONFLICT`=45, `CHECKS_FAILED`=46,
+`COMMAND_FAILED`=47); 50–59 runtime/update
 (`RUNTIME_INCOMPATIBLE`=50, `UPDATE_CONFLICT`=51, `MIGRATION_FAILED`=52, `UPDATE_FAILED`=53,
 `RUNTIME_NOT_BOOTSTRAPPED`=54, `BOOTSTRAP_FAILED`=55, `TOOLCHAIN_MISMATCH`=56,
 `ARTIFACT_INVALID`=57, `PACKAGE_FAILED`=58); 60–69 environment (`GIT_ERROR`=60,
@@ -788,7 +789,7 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   or inside an unclosed `<` is not declared there), `callers` and `impact` its other
   whole-word uses, a typed use such as `val x: Name` among them. Every tool starts without
   a shell, in the code root, with telemetry, update checks and daemons disabled, under its
-  deadline, 16 MiB stdout and 1 MiB stderr.
+  deadline; lookups also under 16 MiB stdout and 1 MiB stderr (`process::capture`).
 * **`exec`** (any command-line tool): expands the `args` template (`{subject}`, `{args}`,
   `{file}`, `{kind}`, `{depth}`, `{limit}`, `{globs}`, `{root}`, `{kb}`; an argument with an
   absent optional value is dropped; input a template cannot carry is refused), runs the
@@ -800,19 +801,33 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   answer with a note. At most 10,000 items are read.
 * **Project capabilities**: `kb run <capability> [ARG...]` routes a capability an `exec`
   tool declares (built-in names and `check`, `doc`, `context`, `run` are reserved) with the
-  same fallback rules and answer; an empty result exits 0. `kb tools` lists them with their
-  description; `doctor` warns when one has no available tool.
+  same fallback rules and answer; an empty result exits 0. When a command failed and no
+  later tool answers, its output is the answer and the error is `COMMAND_FAILED` (47);
+  `TOOL_UNAVAILABLE` remains for a route of which no command ran to an end. `kb tools`
+  lists them with their description; `doctor` warns when one has no available tool.
+* **Project commands** (`run`, `check`) are evidence, not lookups: `process::record` keeps
+  the first and last 8 MiB of each stream, never ends a command for its output, waits for
+  the command and not for its pipes, and returns the partial output at the deadline.
+  `runlog` writes both streams in arrival order to `<cache>/runs/` (directory 0700, files
+  0600, at most 64 MiB each, 30 kept, unredacted; a failure to write is a note).
+  `tools::evidence` (pure) selects the shown lines: for a failure the diagnostics it
+  recognizes and the end, for a success the first quarter and the end, with `omitted` items
+  between them. On Unix kb forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the command's
+  process group, kills it after three seconds and exits 128 + signal; the deadline and the
+  loss of kb's parent process (not under `nohup`) end the group in the same way. On Windows
+  a command is killed at its deadline, and console events reach it directly.
 * **Answer** (`kb.answer.v1`, the `result` of the agent commands inside `kb.cli.v1`):
   `command`, `subject`, `sources[]` (`id`, `adapter`, `version?`, `state`), `items[]` (`kind`,
   `name?`, `path?`, `line?`, `end_line?`, `detail?`, `confidence?`, `source`), `shown`,
   `total`, `truncated`, `notes[]` (≤3), `next[]` (≤3), `excerpts[]?` (`path`, `first_line`,
-  `lines[]`, `next_line?`). Items keep their priority order and are cut to fit; text output
+  `lines[]`, `next_line?`). Items keep their priority order and are cut to fit; `omitted`
+  items count what is missing between output lines and are not part of `shown`; text output
   is at most `--lines` lines (minimum 5, default 30, values above 200 are capped with a
   note) of at most 200 characters, code text keeping at least 120 after a long path: header,
-  items, notes, `next:`, footer; excerpts follow the items outside that bound. An item line is
+  items, notes, `next:`, the logs of project commands, footer; excerpts follow the items outside that bound. An item line is
   `kind  path:line[-end]  name  detail  [confidence]  <source when several>`; `find` writes
   each path once and continues with `match  :LINE  text`. Deterministic for identical tool
-  output; timings and tool probes go to `meta`.
+  output; timings, tool probes and log paths go to `meta`.
 * **Excerpts**: numbered source lines that save the read after a lookup, at most 80 per
   answer, clipped at 300 columns in text. `sym` attaches a single definition (three lines
   above it and its span, 15 lines when the tool reports no end; `next:` names the
@@ -893,11 +908,15 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
 * **`impact <symbol>`**: the routed dependents (the target itself excluded), then the
   features and records governing the affected files (one line each); a knowledge failure
   becomes a note. Diff mode (`--base`/`--head`/`--working-tree`) is unchanged (§11).
-* **`check`**: files from the arguments, else the work-tree diff against `--base` (default
-  `HEAD`, deletions excluded). Runs every `command` tool whose `paths` match (argv with
+* **`check`**: files from the arguments (each in the work tree, or deleted since `HEAD` and
+  then skipped with a note; anything else is `NOT_FOUND`), else the work-tree diff against
+  `--base` (default `HEAD`, deletions excluded). Runs every `command` tool whose `paths` match (argv with
   `{files}` → matched files, `{kb}`/`{host}` prefixes expanded), validates the profile's
-  knowledge when knowledge files changed, and with `--base` evaluates declared probes
+  knowledge when files under its content prefixes changed (configuration, registry,
+  records), and with `--base` evaluates declared probes
   through `verify` (only with a host repository; otherwise a note says they were skipped). `--plan` runs nothing. Failure of any part: `CHECKS_FAILED` (46).
+  All results come first; the output of the failed checks follows and shares the remaining
+  lines, at least six each.
   Commands come only from the registry; nothing a record supplies is executed (ADR 0015).
 * **`tools`** lists routes (and the tool that would answer), tools with adapter,
   capabilities, version, availability and the CodeGraph index state; it never syncs.
