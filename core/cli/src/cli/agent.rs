@@ -73,7 +73,10 @@ pub fn lines(requested: Option<u64>) -> usize {
 /// Items that [`output`] will keep of `answer` as it stands.
 pub fn room(answer: &Answer, requested: Option<u64>) -> usize {
     let lines = lines(requested);
-    let capped = requested.is_some_and(|n| n > lines as u64) && answer.notes.len() < MAX_NOTES;
+    // `output` adds a note about the cap.
+    let capped = requested.is_some_and(|n| n > lines as u64)
+        && answer.notes.len() < MAX_NOTES
+        && !answer.bare;
     answer.room(lines).saturating_sub(usize::from(capped))
 }
 

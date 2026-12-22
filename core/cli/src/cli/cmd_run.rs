@@ -18,7 +18,7 @@ use crate::error::{ErrorCode, KbError, Result};
 use crate::model::tools::{Capability, OutputFormat, RESERVED_CAPABILITIES};
 use crate::output::{CommandOutput, Format};
 use crate::process::{End, Recorded};
-use crate::tools::evidence::{MAX_LINE, Output, Part};
+use crate::tools::evidence::{MAX_LINE, Output, Part, is_blank};
 use crate::tools::exec::{ExecRequest, Execution, item_kind};
 use crate::tools::{self, Answered};
 
@@ -75,6 +75,7 @@ pub fn run(ctx: &Ctx, args: &RunArgs) -> Result<CommandOutput> {
         .collect::<Vec<_>>()
         .join(" ");
     let mut answer = Answer::new("run", subject);
+    answer.bare = args.detail;
     answer.source(execution.outcome.source.clone());
     for n in notes.iter().chain(&execution.outcome.notes) {
         answer.note(n.clone());
@@ -107,6 +108,14 @@ pub fn run(ctx: &Ctx, args: &RunArgs) -> Result<CommandOutput> {
 pub(super) fn recording_notes(recorded: &Recorded) -> Vec<String> {
     let mut notes = Vec::new();
     notes.extend(recorded.log.problem().map(str::to_string));
+    for (name, stream) in [("stdout", &recorded.stdout), ("stderr", &recorded.stderr)] {
+        if !stream.is_whole() {
+            let part = tools::KEPT_BYTES / 2 / 1024 / 1024;
+            notes.push(format!(
+                "kb read only the first and last {part} MiB of {name}"
+            ));
+        }
+    }
     if recorded.held {
         notes.push(
             "a process it left running still holds its output; kb stopped reading".to_string(),
@@ -155,8 +164,8 @@ fn show_failure(execution: &Execution, lines: Option<u64>, answer: &mut Answer) 
 fn failure(cap: &str, execution: &Execution) -> KbError {
     let recorded = &execution.recorded;
     let mut details = json!({ "capability": cap, "tool": execution.tool.id });
-    let mut hint = "the output names the cause; the log holds all of it, so the command need \
-                    not run again to be read";
+    let mut hint = "the log holds the full output: search it for the cause before running the \
+                    command again";
     match recorded.end {
         End::Exited(code) => details["exit_code"] = json!(code),
         End::Signaled(signal) | End::Interrupted(signal) => details["signal"] = json!(signal),
@@ -167,10 +176,9 @@ fn failure(cap: &str, execution: &Execution) -> KbError {
         }
     }
     if recorded.end != End::Deadline && recorded.log.problem().is_some() {
-        hint = "the output names the cause; the log does not hold all of it, and \
-                `--detail` shows more lines";
+        hint = "the log does not hold all of the output; `--detail` shows more lines";
     }
-    let silent = recorded.stdout.lines() + recorded.stderr.lines() == 0;
+    let silent = is_blank(&recorded.stdout) && is_blank(&recorded.stderr);
     if silent && recorded.end != End::Deadline {
         hint = "the command printed nothing; its exit status is all it reports";
     }
@@ -198,8 +206,8 @@ fn show_success(
 ) {
     let recorded = &execution.recorded;
     let tool = &execution.tool;
-    let silent = recorded.stdout.lines() == 0;
-    if silent && recorded.stderr.lines() == 0 {
+    let silent = is_blank(&recorded.stdout);
+    if silent && is_blank(&recorded.stderr) {
         answer.note(if code == 0 {
             format!("{cap} finished with exit 0 and no output")
         } else {
@@ -221,11 +229,14 @@ fn show_success(
         answer.note("the tool returned nothing");
     }
     let stderr = Output::of(&[&recorded.stderr]);
+    let printed = stderr.total();
     let last = stderr.headline().filter(|_| silent);
-    if let Some(line) = stderr.useful().headline().or(last) {
+    let line = stderr.useful().headline().or(last);
+    let unread = execution.unread || printed > usize::from(line.is_some());
+    if let Some(line) = line {
         answer.note(format!("{} on stderr: {line}", tool.id));
     }
-    if answer.items.len() > agent::room(answer, lines) {
+    if unread || answer.items.len() > agent::room(answer, lines) {
         name_log(answer, &tool.id, recorded);
     }
 }
@@ -241,6 +252,7 @@ fn show_lines(
     let aside = Item::new("stderr", &tool.id);
     let stdout = Output::of(&[&recorded.stdout]);
     let stderr = Output::of(&[&recorded.stderr]);
+    let printed = stderr.total();
     let last = stderr.headline();
     let stderr = stderr.useful();
     let total = stdout.total() + stderr.total();
@@ -250,8 +262,12 @@ fn show_lines(
             .map(|line| aside.detail(line).verbatim())
             .into_iter()
             .collect();
+        if printed > 1 {
+            name_log(answer, &tool.id, recorded);
+        }
         return;
     }
+    let unread = printed > stderr.total();
     let mut item = Item::new(&item_kind(tool, cap), &tool.id);
     item.confidence = tool.confidence.clone();
     // What stands beside the text of a line: its kind and confidence.
@@ -260,7 +276,7 @@ fn show_lines(
         .flatten();
     let beside: usize = beside.map(|text| text.chars().count() + 4).sum();
     let fits = total <= agent::room(answer, lines);
-    if !fits || stdout.width().max(stderr.width()) + beside > width {
+    if unread || !fits || stdout.width().max(stderr.width()) + beside > width {
         name_log(answer, &tool.id, recorded);
     }
     let room = agent::room(answer, lines);

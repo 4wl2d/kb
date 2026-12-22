@@ -411,8 +411,9 @@ pub struct Answered {
 }
 
 /// Run a project capability (`kb run`) through its route: the first tool whose command
-/// answers wins. A command that fails or finds nothing hands over to the next tool; when
-/// none answers after a failure, that failure with its output is the result, so that the
+/// answers wins. A command that fails or finds nothing hands over to the next tool. When
+/// none answers, a command that succeeded without a result counts before one that failed.
+/// When all that ran failed, the first failure with its output is the result, so that the
 /// command need not run again to see what went wrong. `TOOL_UNAVAILABLE` is left for a
 /// route of which no command ran to an end.
 pub fn answer_exec(
@@ -454,20 +455,18 @@ pub fn answer_exec(
             format!("{} did not find `{}`", tool.id, request.subject)
         };
         notes.push((&tool.id, note));
-        if execution.accepted.is_none() {
-            failed.get_or_insert(execution);
-        } else if execution.is_silent_success() {
-            failed = None;
-            empty = Some(execution);
+        let first = if execution.accepted.is_none() {
+            &mut failed
         } else {
-            empty.get_or_insert(execution);
-        }
+            &mut empty
+        };
+        first.get_or_insert(execution);
     }
     let attempts = |without: Option<&str>| {
         let others = notes.iter().filter(|(id, _)| Some(*id) != without);
         others.map(|(_, note)| note.clone()).collect::<Vec<_>>()
     };
-    let Some(execution) = failed.or(empty) else {
+    let Some(execution) = empty.or(failed) else {
         return Err(unavailable(&request.capability, attempts(None)));
     };
     // The answer itself says that a command failed, or succeeded without output.
