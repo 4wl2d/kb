@@ -12,6 +12,7 @@ pub mod exec;
 pub mod grep;
 pub mod provider;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -93,7 +94,7 @@ pub struct Probe {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// First line of the tool's `--version`, when asked.
+    /// First line of the tool's `--version`, when asked (never for CodeGraph).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,9 +158,22 @@ fn is_executable(p: &Path) -> bool {
     true
 }
 
+/// The command that prints a tool's version: program, arguments and environment.
+type VersionCommand<'a> = (PathBuf, Vec<String>, &'a BTreeMap<String, String>);
+
 /// Probe availability. `ask_version` runs `<program> --version` (bounded) for adapters
-/// that report their tool; command tools are only resolved, never started.
+/// that report their tool. Command tools are only resolved, and so is CodeGraph, whose
+/// version comes with the state of its index.
 pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
+    let mut p = resolve(tool, roots);
+    if ask_version && let Some(command) = version_command(tool, &p) {
+        set_version(&mut p, tool, &command, &version_of(&command));
+    }
+    p
+}
+
+/// Is the tool's program here? Runs nothing.
+fn resolve(tool: &ToolSpec, roots: &Roots) -> Probe {
     let mut p = Probe {
         id: tool.id.clone(),
         adapter: tool.adapter,
@@ -170,14 +184,6 @@ pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
     };
     if tool.adapter == AdapterKind::GitGrep {
         p.available = true;
-        if ask_version {
-            p.version = version_of(
-                Path::new("git"),
-                &["--version".to_string()],
-                &std::collections::BTreeMap::new(),
-            )
-            .ok();
-        }
         return p;
     }
     let Some(program) = tool.program.as_deref() else {
@@ -192,45 +198,48 @@ pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
     };
     p.program = Some(path.display().to_string());
     p.available = true;
-    let version_args: Vec<String> = match tool.adapter {
-        AdapterKind::Command => Vec::new(),
-        AdapterKind::Exec => tool
-            .version_args
-            .clone()
-            .unwrap_or_else(|| vec!["--version".into()]),
-        AdapterKind::CodeProvider => tool
-            .args
-            .iter()
-            .cloned()
-            .chain(["--version".to_string()])
-            .collect(),
-        _ => vec!["--version".into()],
-    };
-    if ask_version && !version_args.is_empty() {
-        match version_of(&path, &version_args, &tool.env) {
-            Ok(v) => p.version = Some(v),
-            Err(e) => {
-                p.available = false;
-                p.reason = Some(format!(
-                    "`{program} {}` failed: {}",
-                    version_args.join(" "),
-                    e.message
-                ));
-            }
-        }
-    }
     p
 }
 
-fn version_of(
-    program: &Path,
-    args: &[String],
-    env: &std::collections::BTreeMap<String, String>,
-) -> Result<String> {
+fn version_command<'a>(tool: &'a ToolSpec, probe: &Probe) -> Option<VersionCommand<'a>> {
+    let version = || "--version".to_string();
+    let args = match tool.adapter {
+        AdapterKind::Command | AdapterKind::Codegraph => return None,
+        AdapterKind::GitGrep => return Some(("git".into(), vec![version()], &tool.env)),
+        AdapterKind::Exec => tool.version_args.clone().unwrap_or_else(|| vec![version()]),
+        AdapterKind::CodeProvider => tool.args.iter().cloned().chain([version()]).collect(),
+        AdapterKind::Ripgrep => vec![version()],
+    };
+    (!args.is_empty()).then_some((probe.program.as_ref()?.into(), args, &tool.env))
+}
+
+fn set_version(
+    probe: &mut Probe,
+    tool: &ToolSpec,
+    (_, args, _): &VersionCommand,
+    version: &Result<String>,
+) {
+    match version {
+        Ok(v) => probe.version = Some(v.clone()),
+        // The built-in `git grep` answers with the Git that kb itself needs.
+        Err(_) if tool.adapter == AdapterKind::GitGrep => {}
+        Err(e) => {
+            probe.available = false;
+            probe.reason = Some(format!(
+                "`{} {}` failed: {}",
+                tool.program.as_deref().unwrap_or_default(),
+                args.join(" "),
+                e.message
+            ));
+        }
+    }
+}
+
+fn version_of((program, args, env): &VersionCommand) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     tool_env(&mut cmd);
-    cmd.envs(env);
+    cmd.envs(*env);
     let out = capture(
         &mut cmd,
         &[],
@@ -245,16 +254,17 @@ fn version_of(
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let name = program
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let line = line.trim();
-    Ok(if line.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("{name} {line}")
-    } else {
-        line.to_string()
-    })
+    Ok(version_name(program, line.trim()))
+}
+
+/// How answers name a tool: its version line, after the program name when that is a bare
+/// number.
+fn version_name(program: &Path, line: &str) -> String {
+    if !line.starts_with(|c: char| c.is_ascii_digit()) {
+        return line.to_string();
+    }
+    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name} {line}")
 }
 
 /// Environment shared by every tool kb starts: no telemetry, update checks or daemons.
@@ -291,6 +301,8 @@ pub struct Outcome {
     pub call_site: Option<(String, u32)>,
     /// Files of the affected code (`impact`), for relating them to knowledge.
     pub files: Vec<String>,
+    /// How many items the tool counted, when it returned only the first of them.
+    pub total: Option<usize>,
 }
 
 impl Outcome {
@@ -302,6 +314,7 @@ impl Outcome {
             notes: Vec::new(),
             call_site: None,
             files: Vec::new(),
+            total: None,
         }
     }
 }
@@ -328,7 +341,7 @@ pub fn answer_code(
     };
     run_route(route, roots, name, &query.name, |tool, probe| {
         match tool.adapter {
-            AdapterKind::Codegraph => Some(codegraph::query(tool, probe, roots, query)),
+            AdapterKind::Codegraph => Some(codegraph::query(registry, tool, probe, roots, query)),
             AdapterKind::CodeProvider => Some(provider::query(tool, probe, roots, query)),
             AdapterKind::GitGrep => Some(grep::lexical(tool, probe, roots, query)),
             AdapterKind::Exec => Some(exec::query(tool, probe, roots, &exec_request)),
@@ -370,7 +383,8 @@ fn run_route(
     let mut notes = Vec::new();
     let mut outcomes: Vec<Outcome> = Vec::new();
     for tool in route {
-        let probe = probe(tool, roots, true);
+        // The response of a code provider names its version.
+        let probe = probe(tool, roots, tool.adapter != AdapterKind::CodeProvider);
         if !probe.available {
             notes.push(format!(
                 "{} skipped: {}",

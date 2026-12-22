@@ -75,8 +75,9 @@ next: kb callers refresh · kb doc app/auth/Login.kt
 (Synthetic illustration; ids, revisions and counts depend on the corpus and the code.)
 
 * **Header**: the command, the subject and every source with its version and the state of
-  what it read: `index synced, complete` (the live index was brought up to date before the
-  query), `index as is, N file change(s) not indexed` (`sync = "never"`), `commit <sha12>`
+  what it read: `index synced, complete` (the live index is up to date with the work
+  tree), `index as is, N file change(s) not indexed` (`sync = "never"`, or a sync that
+  failed, which a note explains), `commit <sha12>`
   (commit-bound; uncommitted edits are not seen), `working tree, lexical` (a text match),
   or the knowledge revision with `verified`/`unverified` freshness and the completeness.
 * **Items** use `kind  path:line[-end]  name  detail  [confidence]  <source>`. Code
@@ -92,7 +93,8 @@ next: kb callers refresh · kb doc app/auth/Login.kt
   source tag appears when an answer has more than one source.
 * **Notes** (at most 3): fallbacks, limitations, policies that also apply, incomplete
   knowledge. **next** (at most 3): the kb command that usually follows.
-* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut.
+* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut. The
+  total counts what the tool found, also when it returned only the first part of it.
   The command keeps the highest-priority items that fit the bound.
 
 Bounded answer text uses the effective `--lines` limit and at most 200 characters per
@@ -295,7 +297,7 @@ schema = 1
 id = "codegraph"
 adapter = "codegraph"
 program = "codegraph"        # bare name: PATH; {kb}/...: KB root; other relative paths: host root
-sync = "auto"                # codegraph only: incremental sync before every query (default)
+sync = "auto"                # codegraph only: sync before a query when something changed (default)
 
 [[tool]]
 id = "rg"
@@ -348,7 +350,7 @@ find = ["rg", "git-grep"]
 | `version_args` | `exec` | argv that prints the version for `kb tools` (default `["--version"]`; `[]` only checks that the program exists) |
 | `run`, `paths` | `command` | argv after `program` (`{files}` expands to the matched files) and the globs that trigger the check |
 | `description` | `command`, `exec` | one-line purpose shown by `kb tools`, `kb check` and `kb run` |
-| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider`), 900 (`command`) |
+| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider` and the sync of `codegraph`), 900 (`command`) |
 
 Capabilities per adapter: `codegraph` and `code-provider` answer `sym`, `callers`,
 `impact`; `ripgrep` answers `find`; `git-grep` answers all four (lexically for symbols);
@@ -469,10 +471,28 @@ not the receiver; several declarations on one line are each seen; a name after `
 such as `val x: Name` is a use and appears under `callers`.
 
 The codegraph adapter queries the host's own `.codegraph/` index. With `sync = "auto"` it
-runs `codegraph sync <root>` before each query, so answers describe the current work tree.
+runs `codegraph sync <root>` before a query, so answers describe the current work tree, and
+leaves the sync out only when nothing it would look at changed since the last complete one.
+kb decides that from the commit, `git status` with the metadata of every file it lists,
+`codegraph.json`, `.git/info/exclude`, the program and the index database; the record of
+the last sync is in the KB's cache. Where that says too little (no Git work tree, an
+embedded repository, a changed submodule, files marked assume-unchanged or skip-worktree, a
+`codegraph.json` with `include`), every lookup syncs. Git itself does not see a changed
+target of a link that leaves the work tree: run `codegraph sync <root>` after such a change.
+
+Parallel lookups in one checkout share a sync. While another process holds the index, kb
+asks again for up to 20 seconds. A sync has 300 seconds unless the tool sets
+`timeout_seconds`. When it fails and the index still reports nothing left to index, the
+answer comes from the index as it is, with a note; otherwise the next tool answers.
+
 kb never creates a tool index: create it once per checkout with
 `codegraph init --yes <host root>` (keep `.codegraph/` out of Git, for example in
-`.git/info/exclude`). `kb tools` and `kb doctor` report a missing or incomplete index.
+`.git/info/exclude`). When the registry has an `exec` capability that runs the same program
+with `init`, `sync` or `index` as its first argument, messages name that capability
+(`kb run <capability>`) instead. Only an index of exactly this code root counts: the tool
+would also answer from the index of a parent directory or of the main checkout of a nested
+work tree, which describes other files.
+
 kb starts every tool with telemetry, update checks and daemons disabled
 (`CODEGRAPH_TELEMETRY=0`, `CODEGRAPH_NO_UPDATE_CHECK=1`, `CODEGRAPH_NO_DAEMON=1`,
 `DO_NOT_TRACK=1`) and under a deadline and output limits.

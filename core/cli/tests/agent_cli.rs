@@ -30,7 +30,7 @@ case "$1" in
 esac
 "#;
 
-const STATUS_OK: &str = r#"{"initialized": true, "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "index": {"state": "complete", "pendingRefs": 0}}"#;
+const STATUS_OK: &str = r#"{"initialized": true, "version": "1.6.2", "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "index": {"state": "complete", "pendingRefs": 0}}"#;
 
 const QUERY: &str = r#"[
   {"node": {"name": "refreshAll", "kind": "function", "filePath": "app/src/auth/Other.kt", "startLine": 1, "endLine": 2}},

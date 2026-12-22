@@ -1,25 +1,58 @@
 //! CodeGraph adapter over the code root's live index (`.codegraph/` of the host).
 //!
 //! Interactive lookups use the index the developer already keeps, brought up to date by the
-//! tool's incremental `sync` (registry `sync = "auto"`, the default) before every query, so
-//! answers describe the current work tree. kb never creates the index: a missing index makes
-//! the tool unavailable for this code root and routing falls back. The commit-bound
-//! `kb.code.v1` path (ADR 0011) remains for historical and composed context.
+//! tool's incremental `sync` (registry `sync = "auto"`, the default), so answers describe
+//! the current work tree. The sync is left out only when nothing it would look at changed
+//! since the last complete one ([`freshness`]). kb never creates the index: a missing index
+//! makes the tool unavailable for this code root and routing falls back. The tool walks up
+//! to the nearest index, so one that belongs to another directory counts as missing. The
+//! commit-bound `kb.code.v1` path (ADR 0011) remains for historical and composed context.
 
+mod freshness;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{CodeQuery, Outcome, Probe, Roots, ToolSpec, rel_to_code, run_tool};
+use super::exec::exit_reason;
+use super::{
+    CodeQuery, Outcome, Probe, Registry, Roots, ToolSpec, rel_to_code, resolve_program, tool_env,
+    version_name,
+};
 use crate::answer::{Item, Source};
 use crate::error::{KbError, Result};
-use crate::model::tools::{Capability, SyncMode};
+use crate::model::tools::{AdapterKind, Capability, SyncMode};
+use crate::process::{Captured, Limits, capture};
+use crate::util::PathExt;
+
+/// Deadline of one `sync` unless the registry sets `timeout_seconds`: a sync killed halfway
+/// leaves an index that is neither the old nor the new one.
+const SYNC_SECONDS: u64 = 300;
+/// How long a sync is retried while another process works on the index.
+const BUSY_PATIENCE: Duration = Duration::from_secs(20);
+const STDOUT_BYTES: usize = 16 * 1024 * 1024;
+/// `impact` prints every edge between the affected symbols.
+const IMPACT_STDOUT_BYTES: usize = 128 * 1024 * 1024;
+/// Hits asked for when the usual number may have cut off the wanted definition.
+const WIDE_LIMIT: usize = 1000;
 
 /// Index state of the code root as `codegraph status --json` reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexState {
+    /// An index exists for exactly this code root.
     pub initialized: bool,
     pub complete: bool,
     pub pending_changes: u64,
     pub pending_refs: u64,
+    /// The tool as answers name it, e.g. `codegraph 1.6.2`.
+    pub version: Option<String>,
+    /// The other directory whose index the tool would answer from.
+    pub elsewhere: Option<String>,
 }
 
 impl IndexState {
@@ -45,127 +78,424 @@ impl IndexState {
         });
         s
     }
+
+    /// Complete, with nothing left to index.
+    fn current(&self) -> bool {
+        self.initialized && self.complete && self.pending_changes == 0 && self.pending_refs == 0
+    }
+
+    /// The end of a message about a missing index when the tool found another one.
+    pub fn borrowed(&self) -> String {
+        self.elsewhere
+            .as_ref()
+            .map(|other| format!("; the index in {other} describes another tree"))
+            .unwrap_or_default()
+    }
 }
 
-pub fn parse_status(v: &Value) -> IndexState {
+fn parse_status(v: &Value, roots: &Roots) -> IndexState {
     let pending = &v["pendingChanges"];
     let changes = ["added", "modified", "removed"]
         .iter()
         .map(|k| pending[k].as_u64().unwrap_or(0))
         .sum();
+    let initialized = v["initialized"].as_bool().unwrap_or(false);
+    let project = s(v, "projectPath").filter(|path| !same_directory(Path::new(path), &roots.code));
+    let elsewhere = project
+        .or_else(|| s(&v["worktreeMismatch"], "indexRoot"))
+        .filter(|_| initialized)
+        .map(str::to_string);
     IndexState {
-        initialized: v["initialized"].as_bool().unwrap_or(false),
+        initialized: initialized && elsewhere.is_none() && v["worktreeMismatch"].is_null(),
         complete: v["index"]["state"].as_str() == Some("complete"),
         pending_changes: changes,
         pending_refs: v["index"]["pendingRefs"].as_u64().unwrap_or(0),
+        version: None,
+        elsewhere,
     }
 }
 
-fn json_of(out: &crate::process::Captured, what: &str) -> Result<Option<Value>> {
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonical(), b.canonical()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The index database of the code root. CodeGraph takes another directory name than
+/// `.codegraph` from `CODEGRAPH_DIR`.
+fn database_file(tool: &ToolSpec, roots: &Roots) -> PathBuf {
+    let name = tool
+        .env
+        .get("CODEGRAPH_DIR")
+        .cloned()
+        .or_else(|| std::env::var("CODEGRAPH_DIR").ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && name != "." && !name.contains(".."))
+        .filter(|name| !name.contains(['/', '\\']))
+        .unwrap_or_else(|| ".codegraph".into());
+    roots.code.join(name).join("codegraph.db")
+}
+
+/// Does the code root itself have an index? Read from the database file, no process runs.
+pub fn index_present(tool: &ToolSpec, roots: &Roots) -> bool {
+    std::fs::metadata(database_file(tool, roots)).is_ok_and(|md| md.is_file() && md.len() > 0)
+}
+
+/// The command that does `action` (`init`, `sync`, `index`) for the code root: the project
+/// capability registered for the same program, else the tool's own command.
+pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &str) -> String {
+    let own = program.canonical().ok();
+    let registered = registry
+        .config
+        .tools
+        .iter()
+        .filter(|t| {
+            t.adapter == AdapterKind::Exec && t.args.first().is_some_and(|first| first == action)
+        })
+        .filter(|t| {
+            let theirs = t
+                .program
+                .as_deref()
+                .and_then(|program| resolve_program(program, roots))
+                .and_then(|program| program.canonical().ok());
+            own.is_some() && theirs == own
+        })
+        .flat_map(|t| &t.capabilities)
+        .find(|name| Capability::routed(name).is_none());
+    let root = roots.code.display();
+    match registered {
+        Some(name) => format!("kb run {name}"),
+        None if action == "init" => format!("codegraph init --yes {root}"),
+        None => format!("codegraph {action} {root}"),
+    }
+}
+
+fn json_of<T: DeserializeOwned>(out: &Captured, what: &str) -> Result<Option<T>> {
     if out.exit_code != 0 {
         return Err(KbError::invalid_input(format!(
-            "codegraph {what} exited {}: {}",
-            out.exit_code,
-            crate::git::redact(String::from_utf8_lossy(&out.stderr).trim())
+            "codegraph {what} {}",
+            exit_reason(out.exit_code, &out.stderr)
         )));
     }
     // A symbol the index does not know is reported as plain text, not JSON.
     Ok(serde_json::from_slice(&out.stdout).ok())
 }
 
-/// `codegraph status <root> --json`.
-pub fn status(program: &std::path::Path, roots: &Roots, timeout: u64) -> Result<IndexState> {
+/// `codegraph status <root> --json`: the one place that decides whether an index answers
+/// for this code root.
+pub fn status(tool: &ToolSpec, program: &Path, roots: &Roots) -> Result<IndexState> {
     let root = roots.code.display().to_string();
-    let out = run_tool(
-        program,
-        &["status".into(), root, "--json".into()],
-        roots,
-        timeout,
-    )?;
-    let v = json_of(&out, "status")?
+    let args = ["status".into(), root, "--json".into()];
+    let deadline = Duration::from_secs(tool.timeout());
+    let out = run(tool, program, roots, &args, deadline, STDOUT_BYTES)?;
+    let v: Value = json_of(&out, "status")?
         .ok_or_else(|| KbError::invalid_input("codegraph status printed no JSON"))?;
-    Ok(parse_status(&v))
+    let mut state = parse_status(&v, roots);
+    state.version = s(&v, "version").map(|version| version_name(program, version));
+    Ok(state)
 }
 
-pub fn query(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &CodeQuery) -> Result<Outcome> {
-    let program = std::path::PathBuf::from(probe.program.as_deref().unwrap_or("codegraph"));
-    let timeout = tool.timeout();
-    let root = roots.code.display().to_string();
-    let mut state = status(&program, roots, timeout)?;
-    if !state.initialized {
-        return Err(KbError::invalid_input(format!(
-            "no CodeGraph index in {root}; create it with `codegraph init --yes {root}` (kb never creates tool indexes)"
-        )));
-    }
-    let synced = tool.sync.unwrap_or_default() == SyncMode::Auto;
-    if synced {
-        let out = run_tool(&program, &["sync".into(), root.clone()], roots, timeout)?;
-        if out.exit_code != 0 {
-            return Err(KbError::invalid_input(format!(
-                "codegraph sync exited {}",
-                out.exit_code
-            )));
+fn run(
+    tool: &ToolSpec,
+    program: &Path,
+    roots: &Roots,
+    args: &[String],
+    timeout: Duration,
+    stdout: usize,
+) -> Result<Captured> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(&roots.code);
+    tool_env(&mut cmd);
+    cmd.envs(&tool.env);
+    let limits = Limits {
+        timeout,
+        stdout,
+        stderr: 1024 * 1024,
+    };
+    capture(&mut cmd, &[], limits)
+}
+
+/// The index of one code root and the tool that keeps it.
+struct Index<'a> {
+    registry: &'a Registry,
+    tool: &'a ToolSpec,
+    program: PathBuf,
+    roots: &'a Roots,
+}
+
+/// An index that may be queried, and what the answer says about it.
+struct Ready {
+    version: Option<String>,
+    state: String,
+    pending_changes: u64,
+    note: Option<String>,
+}
+
+impl Ready {
+    fn new(state: &IndexState, synced: bool) -> Ready {
+        let pending = (state.pending_changes > 0).then(|| {
+            format!(
+                "{} changed file(s) are not in the index{}",
+                state.pending_changes,
+                if synced { "" } else { " (sync = \"never\")" }
+            )
+        });
+        Ready {
+            version: state.version.clone(),
+            state: state.describe(synced),
+            pending_changes: state.pending_changes,
+            note: pending,
         }
-        state = status(&program, roots, timeout)?;
     }
+}
+
+impl Index<'_> {
+    fn status(&self) -> Result<IndexState> {
+        let state = status(self.tool, &self.program, self.roots)?;
+        if state.initialized {
+            return Ok(state);
+        }
+        let create = maintenance(self.registry, &self.program, self.roots, "init");
+        let aside = if create.starts_with("kb run ") {
+            ""
+        } else {
+            " (kb never creates tool indexes)"
+        };
+        Err(KbError::invalid_input(format!(
+            "no CodeGraph index in {}; create it with `{create}`{aside}{}",
+            self.roots.code.display(),
+            state.borrowed()
+        )))
+    }
+
+    /// Bring the index up to date with the work tree, unless it is known to be.
+    fn prepare(&self) -> Result<Ready> {
+        if self.tool.sync.unwrap_or_default() == SyncMode::Never {
+            return Ok(Ready::new(&self.status()?, false));
+        }
+        let root = &self.roots.code;
+        let present = index_present(self.tool, self.roots);
+        if !present {
+            // The usual end; an index under a name kb does not know is synced every time.
+            self.status()?;
+        }
+        let file = database_file(self.tool, self.roots);
+        let cache = freshness::Cache::new(&crate::env::cache_dir(&self.roots.kb), root);
+        let digest = || {
+            present
+                .then(|| freshness::digest(root, &self.program))
+                .flatten()
+        };
+        let synced = |digest: &Option<String>| {
+            let version = cache.synced(digest.as_deref(), freshness::database(&file).as_deref())?;
+            Some(Ready {
+                version,
+                state: "index synced, complete".into(),
+                pending_changes: 0,
+                note: None,
+            })
+        };
+        let mut before = digest();
+        if let Some(ready) = synced(&before) {
+            return Ok(ready);
+        }
+        // Parallel lookups share one sync: whoever waited looks again.
+        let turn = cache.turn(self.sync_deadline());
+        if turn.waited {
+            before = digest();
+            if let Some(ready) = synced(&before) {
+                return Ok(ready);
+            }
+        }
+        if let Err(failure) = self.sync() {
+            // The index may be up to date all the same, e.g. through the other process.
+            return match self.status() {
+                Ok(state) if state.current() => Ok(Ready {
+                    note: Some(format!(
+                        "{}; the index reports nothing left to index and was queried as it is",
+                        failure.message
+                    )),
+                    ..Ready::new(&state, false)
+                }),
+                _ => Err(failure),
+            };
+        }
+        let database = freshness::database(&file);
+        let state = self.status()?;
+        if let (Some(before), Some(database)) = (before, database)
+            && state.current()
+            && digest().as_ref() == Some(&before)
+            && freshness::database(&file).as_ref() == Some(&database)
+            && freshness::git_reports_every_change(root)
+        {
+            cache.record(before, database, state.version.clone());
+        }
+        Ok(Ready::new(&state, true))
+    }
+
+    fn sync_deadline(&self) -> Duration {
+        Duration::from_secs(self.tool.timeout_seconds.unwrap_or(SYNC_SECONDS))
+    }
+
+    /// `codegraph sync <root>`. Another process may hold the index: the tool then fails at
+    /// once, and is asked again for a while.
+    fn sync(&self) -> Result<()> {
+        let args = ["sync".into(), self.roots.code.display().to_string()];
+        let deadline = self.sync_deadline();
+        let started = Instant::now();
+        let mut busy_since = None;
+        let mut pause = Duration::from_millis(100);
+        loop {
+            let left = deadline.saturating_sub(started.elapsed()).max(pause);
+            let (tool, program) = (self.tool, &self.program);
+            let out = run(tool, program, self.roots, &args, left, STDOUT_BYTES)
+                .map_err(|e| self.sync_error(e, deadline))?;
+            if out.exit_code == 0 {
+                return Ok(());
+            }
+            let again = is_busy(&out.stderr)
+                && busy_since.get_or_insert_with(Instant::now).elapsed() + pause < BUSY_PATIENCE
+                && started.elapsed() + pause < deadline;
+            if !again {
+                return Err(KbError::invalid_input(format!(
+                    "codegraph sync {}",
+                    exit_reason(out.exit_code, &out.stderr)
+                )));
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    fn sync_error(&self, error: KbError, deadline: Duration) -> KbError {
+        if error.details["kind"] != "timeout" {
+            return error;
+        }
+        KbError::invalid_input(format!(
+            "codegraph sync did not finish in {} s; run `{}` once or raise the tool's timeout_seconds",
+            deadline.as_secs(),
+            maintenance(self.registry, &self.program, self.roots, "sync")
+        ))
+    }
+
+    /// Run one lookup command; `None` when the index does not know the symbol.
+    fn ask<T: DeserializeOwned>(
+        &self,
+        args: &[String],
+        stdout: usize,
+        outcome: &mut Outcome,
+    ) -> Result<Option<T>> {
+        let deadline = Duration::from_secs(self.tool.timeout());
+        let out = run(self.tool, &self.program, self.roots, args, deadline, stdout)?;
+        let answer = json_of(&out, &args[0])?;
+        if answer.is_none()
+            && let Some(suggestion) = missing_symbol_suggestion(&out.stdout)
+        {
+            outcome.notes.push(suggestion);
+        }
+        Ok(answer)
+    }
+}
+
+/// Did a sync fail because another process holds the index?
+fn is_busy(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    [
+        "could not acquire the file lock",
+        "rebuild of this index is in progress",
+        "retry when the rebuild finishes",
+    ]
+    .iter()
+    .any(|reason| text.contains(reason))
+}
+
+pub fn query(
+    registry: &Registry,
+    tool: &ToolSpec,
+    probe: &Probe,
+    roots: &Roots,
+    q: &CodeQuery,
+) -> Result<Outcome> {
+    let index = Index {
+        registry,
+        tool,
+        program: PathBuf::from(probe.program.as_deref().unwrap_or("codegraph")),
+        roots,
+    };
+    let ready = index.prepare()?;
     let mut outcome = Outcome::new(Source {
         id: tool.id.clone(),
         adapter: "codegraph".into(),
-        version: probe.version.clone(),
-        state: state.describe(synced),
+        version: ready.version,
+        state: ready.state,
     });
-    if state.pending_changes > 0 {
-        outcome.notes.push(format!(
-            "{} changed file(s) are not in the index{}",
-            state.pending_changes,
-            if synced { "" } else { " (sync = \"never\")" }
-        ));
-    }
-    let limit = q.limit.to_string();
-    let mut args: Vec<String> = match q.capability {
-        Capability::Sym => vec![
-            "query".into(),
-            q.name.clone(),
-            "--limit".into(),
-            (q.limit * 3).max(20).to_string(),
-        ],
-        Capability::Callers => vec!["callers".into(), q.name.clone(), "--limit".into(), limit],
-        Capability::Impact => vec![
-            "impact".into(),
-            q.name.clone(),
-            "--depth".into(),
-            q.depth.to_string(),
-        ],
-        _ => return Err(KbError::internal("codegraph cannot answer this capability")),
-    };
-    args.extend(["--path".into(), root, "--json".into()]);
-    if let Some(kind) = &q.kind
-        && q.capability == Capability::Sym
-    {
-        args.extend(["--kind".into(), kind.clone()]);
-    }
-    if let Some(file) = &q.file
-        && q.capability != Capability::Sym
-    {
-        args.extend(["--file".into(), file.clone()]);
-    }
-    let out = run_tool(&program, &args, roots, timeout)?;
-    let Some(v) = json_of(&out, args[0].as_str())? else {
-        if let Some(suggestion) = missing_symbol_suggestion(&out.stdout) {
-            outcome.notes.push(suggestion);
+    outcome.notes.extend(ready.note);
+    let args = |command: &str, options: &[(&str, Option<String>)]| -> Vec<String> {
+        let root = roots.code.display().to_string();
+        let mut args = vec![command.into(), q.name.clone()];
+        for (option, value) in options {
+            if let Some(value) = value {
+                args.extend([option.to_string(), value.clone()]);
+            }
         }
-        return Ok(outcome);
+        args.extend(["--path".into(), root, "--json".into()]);
+        args
     };
     match q.capability {
-        Capability::Sym => definitions(&mut outcome, &v, roots, q),
+        Capability::Sym => {
+            let usual = (q.limit * 3).max(20);
+            // The tool cannot filter by file: ask for enough to filter here.
+            let mut limit = if q.file.is_some() { WIDE_LIMIT } else { usual };
+            loop {
+                let options = [
+                    ("--limit", Some(limit.to_string())),
+                    ("--kind", q.kind.clone()),
+                ];
+                let Some(hits) = index.ask::<Vec<Value>>(
+                    &args("query", &options),
+                    STDOUT_BYTES,
+                    &mut outcome,
+                )?
+                else {
+                    break;
+                };
+                if hits.len() >= limit && limit < WIDE_LIMIT {
+                    limit = WIDE_LIMIT;
+                    continue;
+                }
+                definitions(&mut outcome, &hits, roots, q);
+                if !outcome.found {
+                    outcome.items.truncate(usual);
+                }
+                if hits.len() >= limit {
+                    outcome.notes.push(format!(
+                        "only the first {limit} matches in the index were looked at; there may be more definitions"
+                    ));
+                }
+                break;
+            }
+        }
         Capability::Callers => {
-            callers(&mut outcome, &v, roots);
-            if state.pending_changes > 0 {
+            let options = [
+                ("--limit", Some(q.limit.to_string())),
+                ("--file", q.file.clone()),
+            ];
+            if let Some(v) = index.ask(&args("callers", &options), STDOUT_BYTES, &mut outcome)? {
+                callers(&mut outcome, &v, roots);
+            }
+            if ready.pending_changes > 0 {
                 outcome.call_site = None;
             }
         }
-        Capability::Impact => impact(&mut outcome, &v, roots),
-        _ => {}
+        Capability::Impact => {
+            let options = [
+                ("--depth", Some(q.depth.to_string())),
+                ("--file", q.file.clone()),
+            ];
+            let args = args("impact", &options);
+            if let Some(v) = index.ask(&args, IMPACT_STDOUT_BYTES, &mut outcome)? {
+                impact(&mut outcome, v, roots);
+            }
+        }
+        _ => return Err(KbError::internal("codegraph cannot answer this capability")),
     }
     Ok(outcome)
 }
@@ -194,20 +524,23 @@ fn line(v: &Value, key: &str) -> Option<u32> {
     v[key].as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
-/// Exact name or qualified-name match (`Type::name`, `pkg.name`, ...).
+/// Exact name or qualified-name match (`Type::name`, `pkg.name`, ...). The index and the
+/// user may separate the parts of a name differently (`::`, `/`, `.`).
 pub fn exact(name: &str, qualified: Option<&str>, wanted: &str) -> bool {
-    name == wanted
+    let dotted = |name: &str| name.replace("::", ".").replace('/', ".");
+    let wanted = dotted(wanted);
+    dotted(name) == wanted
         || qualified.is_some_and(|q| {
-            q == wanted
-                || q.strip_suffix(wanted)
-                    .is_some_and(|p| p.ends_with("::") || p.ends_with('.') || p.ends_with('/'))
+            dotted(q)
+                .strip_suffix(&wanted)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
         })
 }
 
-fn definitions(outcome: &mut Outcome, v: &Value, roots: &Roots, q: &CodeQuery) {
+fn definitions(outcome: &mut Outcome, hits: &[Value], roots: &Roots, q: &CodeQuery) {
     let mut exact_items = Vec::new();
     let mut similar = Vec::new();
-    for hit in v.as_array().into_iter().flatten() {
+    for hit in hits {
         let node = &hit["node"];
         let Some(name) = s(node, "name") else {
             continue;
@@ -252,9 +585,14 @@ fn definitions(outcome: &mut Outcome, v: &Value, roots: &Roots, q: &CodeQuery) {
     outcome.items = similar;
 }
 
-fn ambiguity(outcome: &mut Outcome, v: &Value) {
-    let targets = v["targets"].as_array().map_or(0, Vec::len);
-    if v["ambiguous"].as_bool() == Some(true) || targets > 1 {
+/// What the tool did with the name: several definitions, or a `--file` that fits none of
+/// them, in which case it answers for all.
+fn ambiguity(outcome: &mut Outcome, targets: usize, ambiguous: bool, filtered_out: Option<&str>) {
+    if let Some(note) = filtered_out {
+        let note = crate::git::redact(note);
+        outcome.notes.push(crate::answer::clip(&note, 240));
+    }
+    if ambiguous || targets > 1 {
         outcome.notes.push(format!(
             "{targets} definitions share this name; narrow with --file"
         ));
@@ -262,9 +600,15 @@ fn ambiguity(outcome: &mut Outcome, v: &Value) {
 }
 
 fn callers(outcome: &mut Outcome, v: &Value, roots: &Roots) {
-    outcome.found = v["targets"].as_array().is_some_and(|t| !t.is_empty());
-    ambiguity(outcome, v);
-    let mut seen = std::collections::BTreeSet::new();
+    let targets = v["targets"].as_array().map_or(0, Vec::len);
+    outcome.found = targets > 0;
+    ambiguity(
+        outcome,
+        targets,
+        v["ambiguous"].as_bool() == Some(true),
+        s(v, "note").filter(|_| v["filteredOut"].as_bool() == Some(true)),
+    );
+    let mut seen = BTreeSet::new();
     for def in v["definitions"].as_array().into_iter().flatten() {
         let edges = def["edges"]
             .as_array()
@@ -311,11 +655,10 @@ fn callers(outcome: &mut Outcome, v: &Value, roots: &Roots) {
                     .detail(format!("{} {rel}", s(c, "kind").unwrap_or(""))),
             );
         }
-        if def["truncated"].as_bool() == Some(true) {
-            outcome
-                .notes
-                .push("the tool truncated the caller list; narrow with --file".into());
-        }
+    }
+    // The list stops at the requested limit; the tool still counts every caller.
+    if v["truncated"].as_bool() == Some(true) {
+        outcome.total = v["total"].as_u64().and_then(|n| usize::try_from(n).ok());
     }
     if v["definitions"].as_array().is_none() {
         for c in v["callers"].as_array().into_iter().flatten() {
@@ -332,35 +675,59 @@ fn callers(outcome: &mut Outcome, v: &Value, roots: &Roots) {
     }
 }
 
-fn impact(outcome: &mut Outcome, v: &Value, roots: &Roots) {
-    let targets: Vec<(String, Option<u32>)> = v["targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| Some((rel_to_code(roots, s(t, "filePath")?), line(t, "startLine"))))
-        .collect();
-    outcome.found = !targets.is_empty();
-    ambiguity(outcome, v);
-    let mut files = std::collections::BTreeSet::new();
-    for (path, _) in &targets {
-        files.insert(path.clone());
+/// The parts of `codegraph impact --json` an answer needs; the rest, mostly edges, can be
+/// a hundred times as long.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Impact {
+    #[serde(default)]
+    targets: Vec<Node>,
+    #[serde(default)]
+    ambiguous: bool,
+    #[serde(default)]
+    filtered_out: bool,
+    note: Option<String>,
+    #[serde(default)]
+    affected: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Node {
+    name: Option<String>,
+    kind: Option<String>,
+    file_path: Option<String>,
+    start_line: Option<u32>,
+}
+
+impl Node {
+    fn place(&self, roots: &Roots) -> Option<(String, Option<u32>)> {
+        let path = self.file_path.as_deref().filter(|path| !path.is_empty())?;
+        Some((rel_to_code(roots, path), self.start_line))
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for a in v["affected"].as_array().into_iter().flatten() {
-        let Some(path) = s(a, "filePath") else {
+}
+
+fn impact(outcome: &mut Outcome, v: Impact, roots: &Roots) {
+    let targets: BTreeSet<(String, Option<u32>)> =
+        v.targets.iter().filter_map(|t| t.place(roots)).collect();
+    outcome.found = !targets.is_empty();
+    let filtered_out = v.note.as_deref().filter(|_| v.filtered_out);
+    ambiguity(outcome, v.targets.len(), v.ambiguous, filtered_out);
+    let mut files: BTreeSet<String> = targets.iter().map(|(path, _)| path.clone()).collect();
+    let mut seen = targets;
+    for node in v.affected {
+        let Some((path, at)) = node.place(roots) else {
             continue;
         };
-        let path = rel_to_code(roots, path);
-        let at = line(a, "startLine");
         files.insert(path.clone());
-        if targets.contains(&(path.clone(), at)) || !seen.insert((path.clone(), at)) {
+        if !seen.insert((path.clone(), at)) {
             continue;
         }
         outcome.items.push(
             Item::new("affected", &outcome.source.id)
-                .name(s(a, "name").unwrap_or("?"))
+                .name(node.name.unwrap_or_else(|| "?".into()))
                 .at(path, at)
-                .detail(s(a, "kind").unwrap_or("")),
+                .detail(node.kind.unwrap_or_default()),
         );
     }
     outcome.files = files.into_iter().collect();
@@ -394,12 +761,16 @@ mod tests {
     fn status_reports_pending_work() {
         let st = parse_status(
             &json!({"initialized": true, "pendingChanges": {"added": 1, "modified": 2, "removed": 0}, "index": {"state": "complete", "pendingRefs": 0}}),
+            &roots(),
         );
         assert_eq!(
             st.describe(false),
             "index as is, 3 file change(s) not indexed, complete"
         );
-        assert_eq!(parse_status(&json!({})).describe(true), "no index");
+        assert_eq!(
+            parse_status(&json!({}), &roots()).describe(true),
+            "no index"
+        );
     }
 
     #[test]
@@ -412,13 +783,13 @@ mod tests {
             depth: 2,
             limit: 10,
         };
-        let v = json!([
-            {"node": {"name": "refreshAll", "kind": "function", "filePath": abs("/code/a.kt"), "startLine": 3, "endLine": 9}},
-            {"node": {"name": "pkg.refresh", "qualifiedName": "Source::pkg.refresh", "kind": "import", "filePath": abs("/code/a.kt"), "startLine": 1}},
-            {"node": {"name": "refresh", "qualifiedName": "TokenRefresher::refresh", "kind": "method", "filePath": abs("/code/b.kt"), "startLine": 40, "endLine": 80, "signature": "(): Token"}}
-        ]);
+        let hits = [
+            json!({"node": {"name": "refreshAll", "kind": "function", "filePath": abs("/code/a.kt"), "startLine": 3, "endLine": 9}}),
+            json!({"node": {"name": "pkg.refresh", "qualifiedName": "Source::pkg.refresh", "kind": "import", "filePath": abs("/code/a.kt"), "startLine": 1}}),
+            json!({"node": {"name": "refresh", "qualifiedName": "TokenRefresher::refresh", "kind": "method", "filePath": abs("/code/b.kt"), "startLine": 40, "endLine": 80, "signature": "(): Token"}}),
+        ];
         let mut o = outcome();
-        definitions(&mut o, &v, &roots(), &q);
+        definitions(&mut o, &hits, &roots(), &q);
         assert!(o.found);
         assert_eq!(o.items[0].name.as_deref(), Some("TokenRefresher::refresh"));
         assert_eq!(o.items[0].path.as_deref(), Some("b.kt"));
@@ -429,6 +800,62 @@ mod tests {
         );
         assert!(exact("x", Some("pkg.Type.x"), "x"));
         assert!(!exact("xy", Some("pkg.xy"), "y"));
+    }
+
+    #[test]
+    fn a_qualified_name_matches_whatever_separates_its_parts() {
+        let stored = Some("app/net::Client::refresh");
+        for wanted in [
+            "refresh",
+            "Client.refresh",
+            "Client::refresh",
+            "net.Client.refresh",
+            "app/net.Client::refresh",
+        ] {
+            assert!(exact("refresh", stored, wanted), "{wanted}");
+        }
+        for wanted in ["ient.refresh", "Server.refresh", "Client.refres", "Client"] {
+            assert!(!exact("refresh", stored, wanted), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn the_index_of_another_directory_is_no_index() {
+        let t = tempfile::tempdir().unwrap();
+        let nested = t.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let roots = Roots {
+            code: nested.clone(),
+            ..roots()
+        };
+        let status = |project: &Path, mismatch: Value| {
+            let v = json!({"initialized": true, "projectPath": project, "worktreeMismatch": mismatch, "index": {"state": "complete"}});
+            parse_status(&v, &roots)
+        };
+        assert!(status(&nested, Value::Null).current());
+        assert!(status(&nested.join("."), Value::Null).current());
+        let parent = status(t.path(), Value::Null);
+        assert!(!parent.initialized && !parent.current());
+        assert_eq!(parent.elsewhere, Some(t.path().display().to_string()));
+        assert_eq!(parent.describe(false), "no index");
+        let borrowed = status(
+            &nested,
+            json!({"worktreeRoot": nested, "indexRoot": "/main"}),
+        );
+        assert!(!borrowed.initialized);
+        assert_eq!(borrowed.elsewhere.as_deref(), Some("/main"));
+    }
+
+    #[test]
+    fn only_a_held_index_is_worth_another_sync() {
+        for held in [
+            "✗ Failed to sync: Sync could not acquire the file lock; retry when the index is available.",
+            "✗ Failed to sync: A rebuild of this index is in progress; retry when it finishes.",
+            "✗ Failed to sync: Sync could not open the rebuilt index yet; retry when the rebuild finishes.",
+        ] {
+            assert!(is_busy(held.as_bytes()), "{held}");
+        }
+        assert!(!is_busy(b"Failed to sync: the index must be rebuilt"));
     }
 
     #[test]
@@ -462,6 +889,7 @@ mod tests {
         callers(&mut o, &v, &roots());
         assert!(o.found);
         assert_eq!(o.items.len(), 1);
+        assert_eq!(o.total, None, "the list is complete");
         assert_eq!(o.items[0].line, Some(53));
         assert_eq!(o.items[0].detail.as_deref(), Some("function calls"));
         assert_eq!(
@@ -470,6 +898,27 @@ mod tests {
                 .map(|(path, line)| (path.as_str(), *line)),
             Some(("core/cli/src/cli/cmd_coverage.rs", 53))
         );
+    }
+
+    #[test]
+    fn a_cut_caller_list_keeps_the_count_of_the_tool() {
+        let v = json!({
+            "targets": [{"name": "f", "filePath": "a.rs", "startLine": 4}],
+            "filteredOut": true,
+            "note": "no definition of \"f\" matches file \"b.rs\"",
+            "definitions": [{
+                "callers": [{"id": "g", "name": "g", "kind": "function", "filePath": "c.rs", "startLine": 1}],
+                "edges": [],
+                "total": 41,
+                "truncated": true
+            }],
+            "total": 41,
+            "truncated": true
+        });
+        let mut o = outcome();
+        callers(&mut o, &v, &roots());
+        assert_eq!((o.items.len(), o.total), (1, Some(41)));
+        assert_eq!(o.notes, ["no definition of \"f\" matches file \"b.rs\""]);
     }
 
     #[test]
@@ -483,7 +932,7 @@ mod tests {
             ]
         });
         let mut o = outcome();
-        impact(&mut o, &v, &roots());
+        impact(&mut o, serde_json::from_value(v).unwrap(), &roots());
         assert_eq!(o.items.len(), 2);
         assert_eq!(o.files, ["a.rs", "b.rs", "c.rs"]);
     }

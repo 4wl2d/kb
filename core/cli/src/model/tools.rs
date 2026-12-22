@@ -150,7 +150,8 @@ impl AdapterKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncMode {
-    /// Run the tool's incremental sync before every query.
+    /// Run the tool's incremental sync before a query, unless nothing it would look at
+    /// changed since the last complete one.
     #[default]
     Auto,
     /// Query the index as it is; the answer reports pending changes.

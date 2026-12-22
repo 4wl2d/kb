@@ -115,7 +115,7 @@ pub fn run(ctx: &Ctx, args: &ToolsArgs) -> Result<CommandOutput> {
             if tool.adapter == AdapterKind::Codegraph
                 && let Some(program) = &p.program
             {
-                match codegraph::status(std::path::Path::new(program), &ws.roots, tool.timeout()) {
+                match codegraph::status(tool, std::path::Path::new(program), &ws.roots) {
                     Ok(state) => {
                         detail.push_str(&format!(" · {}", state.describe(false)));
                         if !state.initialized {

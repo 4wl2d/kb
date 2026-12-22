@@ -124,7 +124,8 @@ pub struct Answer {
     /// Source lines of the located code, when the command attaches them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<Excerpt>,
-    /// Items found before bounding.
+    /// Items found before bounding; more than `items` when the tool counted more than it
+    /// returned.
     pub total: usize,
     pub truncated: bool,
     #[serde(skip)]
@@ -173,11 +174,11 @@ impl Answer {
         let lines = lines.clamp(MIN_LINES, MAX_LINES);
         self.notes.truncate(MAX_NOTES);
         self.next.truncate(MAX_NEXT);
-        self.total = self.items.len();
+        self.total = self.total.max(self.items.len());
         let fixed = 2 + self.notes.len() + usize::from(!self.next.is_empty());
         let room = lines.saturating_sub(fixed);
-        self.truncated = self.items.len() > room;
         self.items.truncate(room);
+        self.truncated = self.total > self.items.len();
         self
     }
 

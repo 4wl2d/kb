@@ -81,8 +81,14 @@ system: kb loads no code, discovers nothing and installs nothing.
 ### Latency against commit-bound correctness
 
 Interactive lookups use the host's live CodeGraph index, brought up to date with the
-tool's incremental `sync` before every query (`sync = "auto"`, about 0.2 s on a mid-size
-repository) and reported as `index synced, complete` or with its pending changes. kb never
+tool's incremental `sync` before the query (`sync = "auto"`, about 0.2 s on a mid-size
+repository and much more on a busy machine) and reported as `index synced, complete` or
+with its pending changes. The sync is left out when the commit, `git status`, the metadata
+of the files it lists, the tool's configuration, its program and the index database are
+those of the last complete sync. That is stricter than the tool's own test for changes,
+which starts from `HEAD` and `git status` too; `codegraph status` alone is not enough,
+because it reports nothing pending after a change of an ignore rule or inside an embedded
+repository. Where the comparison is not possible, every lookup syncs. kb never
 creates a tool index; a missing index makes that tool unavailable and routing falls back.
 The commit-bound path stays for what needs historical correctness: `context --with-code`,
 `impact --deep`, coverage fan-in and the `code-provider` adapter, whose answers name the

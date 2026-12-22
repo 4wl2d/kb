@@ -239,7 +239,7 @@ pub fn query(tool: &ToolSpec, probe: &Probe, roots: &Roots, req: &ExecRequest) -
 }
 
 /// A stack trace may end with a runtime version; keep the diagnostic that explains it.
-fn exit_reason(code: i32, stderr: &[u8]) -> String {
+pub(super) fn exit_reason(code: i32, stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
     let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let diagnostic = lines.clone().find(|line| {

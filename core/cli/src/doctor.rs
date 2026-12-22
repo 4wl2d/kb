@@ -1248,19 +1248,19 @@ fn check_tools(env: &Env, loc: &ProfileLocation, host: Option<&HostContext>) -> 
                 .program
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default();
-            match tools::codegraph::status(&program, &roots, t.timeout()) {
+            let maintenance =
+                |action| tools::codegraph::maintenance(&registry, &program, &roots, action);
+            match tools::codegraph::status(t, &program, &roots) {
                 Err(e) => Check::from_error("code-index", CheckStatus::Warn, &e),
                 Ok(state) if !state.initialized => Check::warn(
                     "code-index",
                     format!(
-                        "no CodeGraph index in {}; lookups fall back to the next tool",
-                        roots.code.display()
+                        "no CodeGraph index in {}; lookups fall back to the next tool{}",
+                        roots.code.display(),
+                        state.borrowed()
                     ),
                 )
-                .hint(format!(
-                    "create it once with `codegraph init --yes {}`",
-                    roots.code.display()
-                )),
+                .hint(format!("create it once with `{}`", maintenance("init"))),
                 Ok(state) if !state.complete || state.pending_refs > 0 => Check::warn(
                     "code-index",
                     format!(
@@ -1269,10 +1269,7 @@ fn check_tools(env: &Env, loc: &ProfileLocation, host: Option<&HostContext>) -> 
                         state.describe(false)
                     ),
                 )
-                .hint(format!(
-                    "rebuild with `codegraph index {}`",
-                    roots.code.display()
-                )),
+                .hint(format!("rebuild with `{}`", maintenance("index"))),
                 Ok(state) => Check::ok(
                     "code-index",
                     format!(
