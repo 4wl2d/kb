@@ -15,13 +15,15 @@ use common::{Sandbox, json, stderr, stdout, write};
 use serde_json::Value;
 
 /// `sync` appends to the database like a real one that found work, runs the hook of a test
-/// and fails as long as `held` has lines.
+/// and fails as long as `held` has lines. `status` runs `git status` like the real one, which
+/// rewrites the Git index unless Git is told not to.
 const FAKE_CODEGRAPH: &str = r#"#!/bin/sh
 # SYNTHETIC stand-in for CodeGraph: prints labeled fixture JSON.
 d=$(dirname "$0")
 echo "$*" >> "$d/calls.log"
 case "$1" in
   status)
+    git -C "$2" status --porcelain > /dev/null 2>&1
     if [ -f "$d/status.json" ]; then cat "$d/status.json"
     elif [ -s "$2/.codegraph/codegraph.db" ]; then
       echo '{"initialized": true, "version": "1.6.2", "projectPath": "'"$2"'", "pendingChanges": {"added": 0, "modified": 0, "removed": 0}, "worktreeMismatch": null, "index": {"state": "complete", "pendingRefs": 0}}'
@@ -52,8 +54,23 @@ id = "git-grep"
 adapter = "git-grep"
 "#;
 
-/// Maintenance capabilities of the same program, found through another path.
+/// Maintenance capabilities of the same program, found through another path; the first two
+/// keep an index of the KB itself.
 const MAINTENANCE: &str = r#"[[tool]]
+id = "kb-index-create"
+adapter = "exec"
+program = "{kb}/fake/link/codegraph"
+args = ["init", "--yes", "{kb}"]
+capabilities = ["kb-index-create"]
+version_args = []
+[[tool]]
+id = "kb-index-refresh"
+adapter = "exec"
+program = "{kb}/fake/link/codegraph"
+args = ["sync", "{kb}"]
+capabilities = ["kb-index-refresh"]
+version_args = []
+[[tool]]
 id = "index-create"
 adapter = "exec"
 program = "{kb}/fake/link/codegraph"
@@ -158,6 +175,16 @@ impl World {
             "{answer:#}"
         );
         self.calls()
+    }
+
+    /// Look the symbol up `count` times at once.
+    fn parallel(&self, count: usize) -> Vec<Value> {
+        std::thread::scope(|scope| {
+            let lookups: Vec<_> = (0..count)
+                .map(|_| scope.spawn(|| self.result(&["sym", "refresh"])))
+                .collect();
+            lookups.into_iter().map(|l| l.join().unwrap()).collect()
+        })
     }
 
     fn git(&self, args: &[&str]) {
@@ -294,6 +321,92 @@ fn what_git_does_not_list_is_synced_every_time() {
 }
 
 #[test]
+fn what_git_status_does_not_tell_is_seen_in_the_git_index() {
+    let w = World::new(TOOLS);
+    w.edit("docs/guide.md", "synthetic\n");
+    w.sb.commit_all(&w.host, "docs");
+    assert_eq!(w.lookup(), FULL);
+    assert_eq!(w.lookup(), QUICK);
+    // Files leave the work tree and come back while `git status` stays empty.
+    for (args, present) in [
+        (vec!["set", "docs", ".codegraph"], false),
+        (vec!["disable"], true),
+    ] {
+        w.git(&[vec!["sparse-checkout"], args.clone()].concat());
+        assert_eq!(w.host.join("src").exists(), present);
+        assert_eq!(w.lookup(), FULL, "sparse-checkout {args:?}");
+        assert_eq!(w.lookup(), QUICK, "after sparse-checkout {args:?}");
+    }
+    // An edit of a marked file stays unseen, so nothing is skipped until the mark is gone. A
+    // linked work tree has a Git index of its own.
+    let linked = w.sb.path().join("linked");
+    w.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    write(&linked.join(".codegraph/codegraph.db"), "synthetic index\n");
+    let main = w.host.clone();
+    let mut w = w;
+    for host in [main, linked] {
+        w.host = host;
+        w.lookup();
+        for mark in ["assume-unchanged", "skip-worktree"] {
+            assert_eq!(w.lookup(), QUICK, "before {mark}");
+            w.git(&["update-index", &format!("--{mark}"), "src/other.rs"]);
+            assert_eq!(w.lookup(), FULL, "{mark}");
+            assert_eq!(w.lookup(), FULL, "{mark}");
+            w.git(&["update-index", &format!("--no-{mark}"), "src/other.rs"]);
+            assert_eq!(w.lookup(), FULL, "after {mark}");
+        }
+    }
+}
+
+#[test]
+fn a_submodule_that_is_filled_emptied_or_changed_brings_a_sync() {
+    let w = World::new(TOOLS);
+    let library = |name: &str| {
+        let dir = w.sb.path().join(name);
+        w.sb.init_repo(&dir);
+        write(&dir.join("lib.rs"), "fn library() {}\n");
+        dir
+    };
+    let (inner, outer) = (library("inner"), library("outer"));
+    w.sb.commit_all(&inner, "inner");
+    let add = |dir: &Path, from: &Path, to: &str| {
+        w.sb.git(dir, &["submodule", "add", "-q", from.to_str().unwrap(), to]);
+        w.sb.commit_all(dir, "submodule");
+    };
+    add(&outer, &inner, "deep");
+    add(&w.host, &outer, "lib");
+    let checkout = w.host.join("lib");
+    assert_eq!(w.lookup(), FULL);
+    assert_eq!(w.lookup(), QUICK, "an unchanged submodule");
+    for (args, file, present) in [
+        (vec!["deinit", "-q", "-f", "lib"], "lib.rs", false),
+        (vec!["update", "-q", "--init"], "lib.rs", true),
+        (
+            vec!["update", "-q", "--init", "--recursive"],
+            "deep/lib.rs",
+            true,
+        ),
+    ] {
+        w.git(&[vec!["submodule"], args.clone()].concat());
+        assert_eq!(checkout.join(file).exists(), present);
+        assert_eq!(w.lookup(), FULL, "submodule {args:?}");
+        assert_eq!(w.lookup(), QUICK, "after submodule {args:?}");
+    }
+    // The same rules hold inside it, at any depth.
+    for dir in [checkout.clone(), checkout.join("deep")] {
+        w.sb.git(&dir, &["update-index", "--assume-unchanged", "lib.rs"]);
+        assert_eq!(w.lookup(), FULL);
+        assert_eq!(w.lookup(), FULL);
+        w.sb.git(&dir, &["update-index", "--no-assume-unchanged", "lib.rs"]);
+        assert_eq!(w.lookup(), FULL);
+        assert_eq!(w.lookup(), QUICK);
+    }
+    write(&checkout.join("deep/lib.rs"), "fn changed() {}\n");
+    assert_eq!(w.lookup(), FULL);
+    assert_eq!(w.lookup(), FULL);
+}
+
+#[test]
 fn a_file_changed_while_the_sync_ran_leaves_no_record() {
     let w = World::new(TOOLS);
     write(
@@ -320,18 +433,63 @@ fn an_index_held_by_another_process_is_waited_for() {
 fn parallel_lookups_share_one_sync() {
     let w = World::new(TOOLS);
     write(&w.fake("sync-hook"), "sleep 1\n");
-    std::thread::scope(|scope| {
-        let lookups: Vec<_> = (0..4)
-            .map(|_| scope.spawn(|| w.result(&["sym", "refresh"])))
-            .collect();
-        for lookup in lookups {
-            let answer = lookup.join().unwrap();
-            assert_eq!(answer["sources"][0]["id"], "codegraph", "{answer:#}");
-        }
-    });
+    for answer in w.parallel(4) {
+        assert_eq!(answer["sources"][0]["id"], "codegraph", "{answer:#}");
+    }
     let calls = w.calls();
-    let count = |name: &str| calls.iter().filter(|call| *call == name).count();
-    assert_eq!((count("sync"), count("query")), (1, 4), "{calls:?}");
+    let counts = (count(&calls, "sync"), count(&calls, "query"));
+    assert_eq!(counts, (1, 4), "{calls:?}");
+}
+
+/// How many of the `calls` are `name`.
+fn count(calls: &[String], name: &str) -> usize {
+    calls.iter().filter(|call| *call == name).count()
+}
+
+#[test]
+fn parallel_lookups_share_a_sync_that_leaves_no_record() {
+    let w = World::new(TOOLS);
+    // With an embedded repository nothing is known without a sync.
+    w.sb.init_repo(&w.host.join("vendor/inner"));
+    write(&w.fake("sync-hook"), "sleep 2\n");
+    for answer in w.parallel(5) {
+        assert_eq!(
+            answer["sources"][0]["state"], "index synced, complete",
+            "{answer:#}"
+        );
+    }
+    // Those who asked while the first sync ran need another one, and one is enough for all.
+    let calls = w.calls();
+    assert_eq!(count(&calls, "query"), 5, "{calls:?}");
+    assert!(count(&calls, "sync") <= 2, "{calls:?}");
+}
+
+#[test]
+fn parallel_lookups_share_a_failed_sync() {
+    // A sync that fails, one that does not end, and an index that stays held: that one is
+    // asked for after 0, 0.1, 0.3, 0.7, 1.5 and 2.5 s.
+    let failure = "sleep 2\necho 'x Failed to sync: disk full' >&2\nexit 1\n";
+    for (hook, held, syncs) in [(failure, 0, 1), ("sleep 30\n", 0, 1), ("", 100, 6)] {
+        let tools = TOOLS.replace("/codegraph\"\n", "/codegraph\"\ntimeout_seconds = 3\n");
+        let w = World::new(&tools);
+        write(&w.fake("sync-hook"), hook);
+        write(&w.fake("held"), &"held\n".repeat(held));
+        write(
+            &w.fake("status.json"),
+            r#"{"initialized": true, "pendingChanges": {"modified": 1}, "index": {"state": "complete"}}"#,
+        );
+        for answer in w.parallel(4) {
+            assert_eq!(answer["sources"][0]["id"], "git-grep", "{answer:#}");
+            let notes = answer["notes"].to_string();
+            assert!(
+                notes.contains("codegraph failed: codegraph sync "),
+                "{notes}"
+            );
+        }
+        let calls = w.calls();
+        assert!(count(&calls, "sync") <= syncs, "{hook}: {calls:?}");
+        assert_eq!(count(&calls, "status"), 4, "{hook}: {calls:?}");
+    }
 }
 
 #[test]
@@ -535,6 +693,27 @@ fn a_cut_caller_list_says_how_many_there_are() {
     let text = stdout(&w.run(&["callers", "refresh"], &[]));
     assert!(text.contains("\n-- 1 of 41 (truncated"), "{text}");
     assert!(!text.contains("--file"), "one definition: {text}");
+}
+
+#[test]
+fn json_of_another_shape_is_not_an_unknown_symbol() {
+    let w = World::new(TOOLS);
+    for response in [
+        r#"{"targets": [{"name": "refresh", "filePath": "src/client.rs", "startLine": -1}]}"#,
+        r#"{"targets": [{"name": "refresh""#,
+    ] {
+        write(&w.fake("impact.json"), response);
+        let o = w.run(&["impact", "refresh"], &[]);
+        let text = stdout(&o);
+        assert!(
+            text.contains(
+                "note: codegraph failed: codegraph impact printed JSON kb does not understand: "
+            ),
+            "{text}{}",
+            stderr(&o)
+        );
+        assert!(!text.contains("codegraph did not find"), "{text}");
+    }
 }
 
 #[test]

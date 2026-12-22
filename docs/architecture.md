@@ -788,12 +788,14 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   code root; non-exact symbol matches are dropped once an exact one exists and are labelled
   `similar` otherwise. An index absent from exactly this root (`status` decides; an index of
   a parent directory or another work tree counts as absent) makes it unavailable; kb never
-  creates one. `sync` and `status` are skipped when a digest of what a sync looks at (`HEAD`,
-  `git status` and the metadata of the files it lists, `codegraph.json`, `info/exclude`, the
-  program) and the identity of the index database equal those recorded after the last
-  complete sync (`tools/codegraph/freshness.rs`); without a digest it always syncs. Syncs of
-  one root take an advisory lock in the cache, wait up to 20 s for a foreign holder of the
-  index and have 300 s by default. `code-provider` sends a `kb.code.v1` request for the code root's
+  creates one. `sync` and `status` are skipped when a digest of the work tree as Git sees it
+  (`HEAD`, `git status` and the metadata of the files it lists, the Git index, that of every
+  submodule, `codegraph.json`, `info/exclude`, the program) and the identity of the index
+  database equal those recorded after the last complete sync
+  (`tools/codegraph/freshness.rs`); without a digest it always syncs. Syncs of one root take
+  an advisory lock in the cache, whose file tells those who waited how the sync ended; they
+  wait up to 20 s for a foreign holder of the index and have 300 s by default, the wait for
+  the lock included. `code-provider` sends a `kb.code.v1` request for the code root's
   `HEAD` and validates the response against Git objects (§ ADR 0011); answers are labelled
   with the commit. `ripgrep` and `git-grep` search with fixed strings by default, smart
   case, at most 20 matches per file and 500 characters of a matched line, ranked from path

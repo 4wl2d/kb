@@ -13,13 +13,13 @@ mod freshness;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::exec::exit_reason;
+use super::exec::{self, ExecRequest, exit_reason};
 use super::{
     CodeQuery, Outcome, Probe, Registry, Roots, ToolSpec, rel_to_code, resolve_program, tool_env,
     version_name,
@@ -130,8 +130,39 @@ fn database_file(tool: &ToolSpec, roots: &Roots) -> PathBuf {
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty() && name != "." && !name.contains(".."))
         .filter(|name| !name.contains(['/', '\\']))
-        .unwrap_or_else(|| ".codegraph".into());
+        .unwrap_or_else(|| {
+            directory_name(&roots.code, on_windows_drive(&roots.code) && under_wsl()).into()
+        });
     roots.code.join(name).join("codegraph.db")
+}
+
+/// Under WSL, the index of a checkout on a Windows drive may be kept apart from the one that
+/// CodeGraph for Windows has in the same directory. CodeGraph then prefers its own.
+fn directory_name(root: &Path, shared_with_windows: bool) -> &'static str {
+    if shared_with_windows && root.join(".codegraph-wsl").is_dir() {
+        ".codegraph-wsl"
+    } else {
+        ".codegraph"
+    }
+}
+
+/// Is `path` below `/mnt/<drive letter>`?
+fn on_windows_drive(path: &Path) -> bool {
+    let mut parts = path.iter().skip(1).map(|part| part.as_encoded_bytes());
+    path.has_root()
+        && parts.next() == Some(b"mnt")
+        && matches!(parts.next(), Some([drive]) if drive.is_ascii_alphabetic())
+}
+
+fn under_wsl() -> bool {
+    cfg!(target_os = "linux")
+        && (["WSL_DISTRO_NAME", "WSL_INTEROP"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            || std::fs::read_to_string("/proc/version").is_ok_and(|kernel| {
+                let kernel = kernel.to_lowercase();
+                kernel.contains("microsoft") || kernel.contains("wsl")
+            }))
 }
 
 /// Does the code root itself have an index? Read from the database file, no process runs.
@@ -140,7 +171,7 @@ pub fn index_present(tool: &ToolSpec, roots: &Roots) -> bool {
 }
 
 /// The command that does `action` (`init`, `sync`, `index`) for the code root: the project
-/// capability registered for the same program, else the tool's own command.
+/// capability registered for the same program and directory, else the tool's own command.
 pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &str) -> String {
     let own = program.canonical().ok();
     let registered = registry
@@ -156,7 +187,7 @@ pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &
                 .as_deref()
                 .and_then(|program| resolve_program(program, roots))
                 .and_then(|program| program.canonical().ok());
-            own.is_some() && theirs == own
+            own.is_some() && theirs == own && for_code_root(t, roots)
         })
         .flat_map(|t| &t.capabilities)
         .find(|name| Capability::routed(name).is_none());
@@ -168,6 +199,16 @@ pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &
     }
 }
 
+/// Does a registered command work on the code root? It runs there, so without a path it does.
+fn for_code_root(tool: &ToolSpec, roots: &Roots) -> bool {
+    exec::expand(tool, roots, &ExecRequest::default()).is_ok_and(|args| {
+        args.iter()
+            .skip(1)
+            .filter(|arg| !arg.starts_with('-'))
+            .all(|path| same_directory(&roots.code.join(path), &roots.code))
+    })
+}
+
 fn json_of<T: DeserializeOwned>(out: &Captured, what: &str) -> Result<Option<T>> {
     if out.exit_code != 0 {
         return Err(KbError::invalid_input(format!(
@@ -175,8 +216,15 @@ fn json_of<T: DeserializeOwned>(out: &Captured, what: &str) -> Result<Option<T>>
             exit_reason(out.exit_code, &out.stderr)
         )));
     }
-    // A symbol the index does not know is reported as plain text, not JSON.
-    Ok(serde_json::from_slice(&out.stdout).ok())
+    match serde_json::from_slice(&out.stdout) {
+        Ok(answer) => Ok(Some(answer)),
+        // A symbol the index does not know is reported as plain text, not JSON.
+        Err(_) if !matches!(out.stdout.trim_ascii_start(), [b'{' | b'[', ..]) => Ok(None),
+        Err(e) => Err(KbError::invalid_input(format!(
+            "codegraph {what} printed JSON kb does not understand: {}",
+            crate::answer::clip(&crate::git::redact(&e.to_string()), 160)
+        ))),
+    }
 }
 
 /// `codegraph status <root> --json`: the one place that decides whether an index answers
@@ -204,6 +252,9 @@ fn run(
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(&roots.code);
     tool_env(&mut cmd);
+    // `codegraph status` runs `git status`, which would otherwise write the refreshed Git
+    // index: a change of the work tree for `freshness`.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.envs(&tool.env);
     let limits = Limits {
         timeout,
@@ -271,6 +322,9 @@ impl Index<'_> {
         if self.tool.sync.unwrap_or_default() == SyncMode::Never {
             return Ok(Ready::new(&self.status()?, false));
         }
+        // One budget for the wait and the sync.
+        let asked = SystemTime::now();
+        let deadline = Instant::now() + self.sync_time();
         let root = &self.roots.code;
         let present = index_present(self.tool, self.roots);
         if !present {
@@ -279,13 +333,9 @@ impl Index<'_> {
         }
         let file = database_file(self.tool, self.roots);
         let cache = freshness::Cache::new(&crate::env::cache_dir(&self.roots.kb), root);
-        let digest = || {
-            present
-                .then(|| freshness::digest(root, &self.program))
-                .flatten()
-        };
-        let synced = |digest: &Option<String>| {
-            let version = cache.synced(digest.as_deref(), freshness::database(&file).as_deref())?;
+        let digest = |submodules: &[String]| freshness::digest(root, &self.program, submodules);
+        let synced = || {
+            let version = cache.synced(freshness::database(&file).as_deref(), digest)?;
             Some(Ready {
                 version,
                 state: "index synced, complete".into(),
@@ -293,87 +343,104 @@ impl Index<'_> {
                 note: None,
             })
         };
-        let mut before = digest();
-        if let Some(ready) = synced(&before) {
+        if let Some(ready) = synced() {
             return Ok(ready);
         }
-        // Parallel lookups share one sync: whoever waited looks again.
-        let turn = cache.turn(self.sync_deadline());
-        if turn.waited {
-            before = digest();
-            if let Some(ready) = synced(&before) {
-                return Ok(ready);
-            }
+        // Parallel lookups share one sync: whoever waited looks again, and otherwise takes
+        // the outcome of a sync that left no record.
+        let turn = cache.turn(deadline);
+        if turn.waited
+            && let Some(ready) = synced()
+        {
+            return Ok(ready);
         }
-        if let Err(failure) = self.sync() {
+        let shared = if turn.gave_up() {
+            Some(Err(self.overlong()))
+        } else {
+            turn.outcome_since(asked)
+        };
+        let mut before = None;
+        let outcome = match shared {
+            Some(outcome) => {
+                drop(turn);
+                outcome
+            }
+            None => {
+                before = present
+                    .then(|| freshness::submodules(root))
+                    .flatten()
+                    .and_then(|submodules| Some((digest(&submodules)?, submodules)));
+                let began = SystemTime::now();
+                let outcome = self.sync(deadline);
+                turn.ended(began, &outcome);
+                outcome
+            }
+        };
+        if let Err(failure) = outcome {
             // The index may be up to date all the same, e.g. through the other process.
             return match self.status() {
                 Ok(state) if state.current() => Ok(Ready {
                     note: Some(format!(
-                        "{}; the index reports nothing left to index and was queried as it is",
-                        failure.message
+                        "{failure}; the index reports nothing left to index and was queried as it is"
                     )),
                     ..Ready::new(&state, false)
                 }),
-                _ => Err(failure),
+                _ => Err(KbError::invalid_input(failure)),
             };
         }
         let database = freshness::database(&file);
         let state = self.status()?;
-        if let (Some(before), Some(database)) = (before, database)
+        if let (Some((before, submodules)), Some(database)) = (before, database)
             && state.current()
-            && digest().as_ref() == Some(&before)
+            && digest(&submodules).as_ref() == Some(&before)
             && freshness::database(&file).as_ref() == Some(&database)
-            && freshness::git_reports_every_change(root)
         {
-            cache.record(before, database, state.version.clone());
+            cache.record(before, submodules, database, state.version.clone());
         }
         Ok(Ready::new(&state, true))
     }
 
-    fn sync_deadline(&self) -> Duration {
+    fn sync_time(&self) -> Duration {
         Duration::from_secs(self.tool.timeout_seconds.unwrap_or(SYNC_SECONDS))
     }
 
     /// `codegraph sync <root>`. Another process may hold the index: the tool then fails at
     /// once, and is asked again for a while.
-    fn sync(&self) -> Result<()> {
+    fn sync(&self, deadline: Instant) -> freshness::Outcome {
         let args = ["sync".into(), self.roots.code.display().to_string()];
-        let deadline = self.sync_deadline();
-        let started = Instant::now();
         let mut busy_since = None;
         let mut pause = Duration::from_millis(100);
         loop {
-            let left = deadline.saturating_sub(started.elapsed()).max(pause);
+            let left = deadline.saturating_duration_since(Instant::now());
             let (tool, program) = (self.tool, &self.program);
-            let out = run(tool, program, self.roots, &args, left, STDOUT_BYTES)
-                .map_err(|e| self.sync_error(e, deadline))?;
+            let out = run(tool, program, self.roots, &args, left, STDOUT_BYTES).map_err(|e| {
+                if e.details["kind"] == "timeout" {
+                    self.overlong()
+                } else {
+                    e.message
+                }
+            })?;
             if out.exit_code == 0 {
                 return Ok(());
             }
             let again = is_busy(&out.stderr)
                 && busy_since.get_or_insert_with(Instant::now).elapsed() + pause < BUSY_PATIENCE
-                && started.elapsed() + pause < deadline;
+                && Instant::now() + pause < deadline;
             if !again {
-                return Err(KbError::invalid_input(format!(
-                    "codegraph sync {}",
-                    exit_reason(out.exit_code, &out.stderr)
-                )));
+                let reason = exit_reason(out.exit_code, &out.stderr);
+                return Err(format!("codegraph sync {reason}"));
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_secs(1));
         }
     }
 
-    fn sync_error(&self, error: KbError, deadline: Duration) -> KbError {
-        if error.details["kind"] != "timeout" {
-            return error;
-        }
-        KbError::invalid_input(format!(
+    fn overlong(&self) -> String {
+        format!(
             "codegraph sync did not finish in {} s; run `{}` once or raise the tool's timeout_seconds",
-            deadline.as_secs(),
+            self.sync_time().as_secs(),
             maintenance(self.registry, &self.program, self.roots, "sync")
-        ))
+        )
     }
 
     /// Run one lookup command; `None` when the index does not know the symbol.
@@ -844,6 +911,21 @@ mod tests {
         );
         assert!(!borrowed.initialized);
         assert_eq!(borrowed.elsewhere.as_deref(), Some("/main"));
+    }
+
+    #[test]
+    fn a_checkout_on_a_windows_drive_may_have_an_index_for_wsl() {
+        for path in ["/mnt/c", "/mnt/D/work/app"] {
+            assert!(on_windows_drive(Path::new(path)), "{path}");
+        }
+        for path in ["/mnt", "/mnt/wsl/app", "/home/mnt/c/app", "mnt/c", "/c/app"] {
+            assert!(!on_windows_drive(Path::new(path)), "{path}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(directory_name(t.path(), true), ".codegraph");
+        std::fs::create_dir(t.path().join(".codegraph-wsl")).unwrap();
+        assert_eq!(directory_name(t.path(), true), ".codegraph-wsl");
+        assert_eq!(directory_name(t.path(), false), ".codegraph");
     }
 
     #[test]

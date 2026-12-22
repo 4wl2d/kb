@@ -221,7 +221,8 @@ KB repository is written. `kb sync` states this and checks it:
   wt-stat-<profile>.json                  working-tree stat cache
   runs/<time>-<pid>-<n>-<tool>.log        full output of kb run and kb check commands (private, 30 kept)
   codegraph/<16 hex>.json                 last complete CodeGraph sync of one code root
-  codegraph/<16 hex>.lock                 lock that lets one kb at a time sync that index
+  codegraph/<16 hex>.lock                 lock that lets one kb at a time sync that index,
+                                          with the outcome of the last sync
 <KB root>/.cache/engine-stamp              warm-path stamp of the engine fingerprint (engine runtimes
                                           live in the per-user store: `kb engine info`)
 ```
