@@ -68,6 +68,7 @@ modules) and the integration suites in `core/cli/tests/`:
 | `trust_workflow.rs`, `verify_workflow.rs` | stamps/drift/ledger/freshness and probes over real staged/committed inputs |
 | `evaluation.rs` | labeled routing metrics, chronological history, missingness and determinism |
 | `agent_cli.rs` | the agent commands (`sym`, `callers`, `impact <symbol>`, `doc`, `find`, `check`, `tools`): routing through the tool registry, fallbacks with notes, `NOT_FOUND` with the answer printed, forced and invalid routes, bounded and sorted answers, checks run without a shell (`--plan` runs nothing, `CHECKS_FAILED`), changed-knowledge validation and the knowledge part of `doc` and `impact`; a labeled shell stand-in replaces CodeGraph |
+| `run_output.rs` | what `kb run` and `kb check` keep of a command: the lines that locate failures in synthetic cargo, Gradle, unittest, ShellCheck and rustfmt output, both ends of a long success, the log, `--detail`, `COMMAND_FAILED`, missing and deleted files; on Unix also signals, a lost parent, deadlines and output beyond the memory limit |
 
 The optional provider crate has synthetic native-output tests and an end-to-end deadline
 test (`core/providers/tests/deadline.rs`): it drives the real `kb-code-provider` binary with
@@ -221,8 +222,8 @@ freshness handling, like `codegraph.rs`) and is an engine change:
 1. Add one module in `core/cli/src/tools/` next to `codegraph.rs`, `provider.rs`,
    `grep.rs`, `exec.rs` and `command.rs`. It turns a `CodeQuery` into an `Outcome`: items with path,
    line, confidence and a `Source` that names the tool, its version and the state of what
-   it read. Start the program through `run_tool`, which applies the deadline, the output
-   limits and the shared environment (telemetry, update checks and daemons off). The
+   it read. Start the program through `run_tool` (`run_recorded` is for project commands),
+   which applies the deadline, the output limits and the shared environment (telemetry, update checks and daemons off). The
    adapter never creates a tool index or installs anything; a missing index makes the tool
    unavailable so routing falls back.
 2. Add an `AdapterKind` variant in `core/cli/src/model/tools.rs` with its name,

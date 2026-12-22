@@ -24,6 +24,7 @@ scope: each of those changes what the answer means, so say so when you do it.
 | `ENGINE_DIVERGED` (43) | [engine divergence](#engine_diverged) |
 | `IMPACT_UNACKNOWLEDGED` (44) | [impact](#impact_unacknowledged) |
 | `CHECKS_FAILED` (46) | [checks](#checks_failed) |
+| `COMMAND_FAILED` (47), a `kb run` exit above 128 | [project commands](#command_failed) |
 | `TOOL_UNAVAILABLE` (65), an invalid `tools.toml` (`CONFIG_INVALID` (11), `TOOLS_INVALID`) | [tools](#tool_unavailable-and-toolstoml) |
 | the host commit-msg hook rejects commits or never runs | [commit-msg hook](#commit-msg-hook) |
 | `UNSUPPORTED_SCHEMA_VERSION` (13), `MIGRATION_FAILED` (52) | [schema versions](#unsupported_schema_version-and-migration_failed) |
@@ -330,16 +331,35 @@ nothing is written:
   failed check (a registry tool id, `knowledge` or `probes`).
 * **Cause**, one or more of:
   * a `command` tool whose `paths` match a changed file exited non-zero (`failed (exit N)`),
-    exceeded its deadline or output limit (`error: ...`), or its program is not an
+    was killed or exceeded its deadline (`error: ...`), or its program is not an
     executable file on this machine (`not run: ...`);
   * knowledge files of this profile changed and validating them found errors;
   * with `--base` in a host repository, a probe declared by a record failed (the same
     evaluation as `kb verify --diff <base>`).
-* **Fix**: read the `output` lines under the failed check (the last lines of its output),
+* **Fix**: read the `output` lines of the failed check (the lines that locate the problem
+  and the end); all of its output is in the file named by `full output of <check>:`. Then
   fix the code or the knowledge and run `kb check` again. `--plan` lists what would run
   without running anything. For knowledge errors run `kb validate`; for probes,
   `kb verify --diff <base>`. A missing program is installed by the user or removed from
   the registry through review. Never weaken a check or edit `tools.toml` to make it pass.
+
+`kb check <file>` exits 16 (`NOT_FOUND`) when a named file is neither in the work tree nor
+at `HEAD`; `details.missing[]` lists them. Names are relative to the current directory.
+
+## COMMAND_FAILED
+
+* **Symptom**: `kb run <capability>` prints `output` lines and exits 47:
+  ``error[COMMAND_FAILED]: `unit-tests` exited 101``.
+* **Cause**: the command itself ran and ended with an exit code outside its `ok_exit`, was
+  killed by a signal, or exceeded its deadline. kb and the tool registry work.
+* **Fix**: the answer shows the lines that locate the failure and the end of the output;
+  `full output of <tool>: <path>` names the file with all of it, so the command need not
+  run again to be read. For a deadline, raise `timeout_seconds` of the tool through review.
+  A tool for which another exit code is a normal answer lists it in `ok_exit`.
+* **Exit 129, 130 or 143** without an answer: kb was told to stop (`SIGHUP`, `SIGINT`,
+  `SIGTERM`), or the process that started it disappeared (129), and it ended the command.
+  stderr names the log of the output until then. Use `nohup` for a command that has to
+  outlive its shell.
 
 ## TOOL_UNAVAILABLE and tools.toml
 
@@ -606,6 +626,7 @@ runtimes live in the per-user store, see [runtime and installation](#runtime-and
 | `runtime/<fingerprint>/` (`kb`, `BUILD-INFO`) | runtimes the retired `kbw` built; still used for their fingerprint | then that fingerprint needs `kb engine bootstrap` or `kb engine install` (into the store) |
 | `git/<16 hex>.git` | isolated mirrors of the approved ref | the offline fallback is lost until the next online call |
 | `index/<profile>.sqlite` (+ `-wal`, `-shm`, `.lock`, `.corrupt-*`) | derived index | rebuilt on the next read |
+| `runs/<time>-<pid>-<n>-<tool>.log` | the full, unredacted output of `kb run` and `kb check` commands (on Unix readable only by you); about 30 are kept | harmless |
 | `wt-stat-<profile>.json` | working-tree stat cache | harmless |
 | `update/<branch with / replaced>/` (e.g. `update/kb-update-v0.1.1/`) | `update prepare` worktrees | use `kb update abandon <branch> --apply` instead (a dry-run without `--apply`) |
 | `cargo-target/` | default Cargo target dir of source bootstraps (override with `KB_CARGO_TARGET_DIR`; a relative value is resolved against the current directory) | the next bootstrap rebuilds all dependencies |

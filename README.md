@@ -182,7 +182,7 @@ Details: [docs/downstream.md](docs/downstream.md) and [ADR 0001](docs/adr/0001-d
 | `core/release.toml` | bootstrap and compatibility manifest (versions, toolchain, engine-owned paths) |
 | `project/` | project-owned knowledge (created by `kb init` in a downstream) |
 | `docs/` | user guides, the [architecture](docs/architecture.md) contract, [ADRs](docs/adr/) and [prompts](docs/prompts/); index: [docs/README.md](docs/README.md) |
-| `.cache/` | Git mirror, SQLite index, engine fingerprint stamp, Cargo builds; git-ignored |
+| `.cache/` | Git mirror, SQLite index, engine fingerprint stamp, logs of project commands, Cargo builds; git-ignored |
 
 ## Quickstart from a clean checkout
 
@@ -389,7 +389,7 @@ have stable symbolic codes and grouped exit codes:
 | 10–19 | project and configuration | `PROJECT_NOT_INITIALIZED` 10, `UNKNOWN_SCOPE` 15 |
 | 20–29 | freshness and snapshots | `FRESHNESS_UNVERIFIED` 20, `UPDATE_REQUIRED` 21, `SKILL_OUTDATED` 23 |
 | 30–39 | context | `CONTEXT_INCOMPLETE` 30 (full result printed), `CONTEXT_BUDGET_EXCEEDED` 31 |
-| 40–49 | checks | `VALIDATION_FAILED` 40, `ROUTING_TESTS_FAILED` 41, `DRIFT_DETECTED` 42, `IMPACT_UNACKNOWLEDGED` 44, `CHECKS_FAILED` 46 |
+| 40–49 | checks | `VALIDATION_FAILED` 40, `ROUTING_TESTS_FAILED` 41, `DRIFT_DETECTED` 42, `IMPACT_UNACKNOWLEDGED` 44, `CHECKS_FAILED` 46, `COMMAND_FAILED` 47 |
 | 50–59 | runtime and update | `RUNTIME_INCOMPATIBLE` 50, `UPDATE_CONFLICT` 51, `RUNTIME_NOT_BOOTSTRAPPED` 54, `BOOTSTRAP_FAILED` 55, `ARTIFACT_INVALID` 57 |
 | 60–69 | environment | `GIT_ERROR` 60, `INDEX_ERROR` 61, `UNSAFE_PATH` 63, `TOOL_UNAVAILABLE` 65, `DOWNLOAD_FAILED` 66 |
 

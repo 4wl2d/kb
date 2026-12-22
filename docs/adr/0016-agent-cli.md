@@ -96,12 +96,20 @@ A check is (1) a `command` tool whose `paths` globs match a changed file, (2) va
 of the profile's knowledge when knowledge files changed, (3) with `--base` and a host
 repository, the static probes records declare (`kb verify`); without a host they are skipped
 with a note. kb runs configured commands: argv without a shell,
-in the code root, with the tool's deadline and output limits, `{files}` expanded to the
+in the code root, with the tool's deadline, `{files}` expanded to the
 matched files. The rule of ADR 0015 holds unchanged: nothing a record supplies is ever
 executed. Commands come only from the registry of the KB checkout that supplies the engine,
 which is the same trust root as the `kb` binary the user already runs; a registry change
 is reviewed like engine code. `--plan` lists what would run. Any failure is
 `CHECKS_FAILED` (46) with the full answer printed.
+
+The commands of `kb check` and `kb run` are builds and tests: slow, noisy, and worth
+running once. Their output is therefore evidence and not a lookup result. No amount of
+output ends them; a failure shows the lines that locate it and the end of the output; all
+of it stays in a private log in the cache, whose path the answer names. A `kb run` command
+that ran and failed is `COMMAND_FAILED` (47), distinct from `TOOL_UNAVAILABLE` (65): the
+caller has to fix the code, not the tool setup. A command never outlives the caller that
+waits for it: kb passes signals on and notices when its parent process is gone.
 
 ### Feature documentation
 
@@ -163,5 +171,6 @@ CodeGraph's `callees` and `affected` commands as project capabilities.
   uploader or plugin system and makes no LLM calls; it now does route to external code
   tools and run configured checks.
 * Versions: skill protocol 3; CLI protocol stays `kb.cli.v1` (new commands, the answer
-  result and the error codes `CHECKS_FAILED` 46 and `TOOL_UNAVAILABLE` 65 are additive);
+  result and the error codes `CHECKS_FAILED` 46, `COMMAND_FAILED` 47 and
+  `TOOL_UNAVAILABLE` 65 are additive);
   document schema 2 and index schema 2 are unchanged; new `tools.toml` schema 1.
