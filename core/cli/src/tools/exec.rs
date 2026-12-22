@@ -14,9 +14,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use super::{Outcome, Probe, Roots, ToolSpec, rel_to_code, run_recorded, run_with_env};
+use super::{Outcome, Probe, Roots, ToolSpec, evidence, rel_to_code, run_recorded, run_with_env};
 use crate::answer::{Item, Source};
 use crate::error::{KbError, Result};
 use crate::model::tools::{ItemField, OutputFormat, placeholders};
@@ -161,6 +162,8 @@ pub struct Execution {
     pub recorded: Recorded,
     /// The exit code, when `ok_exit` lists it.
     pub accepted: Option<i32>,
+    /// stdout holds more than the items: lines that are no match, or text instead of JSON.
+    pub unread: bool,
     /// The `prepare` step ended the request; the command itself did not run.
     pub preparing: bool,
 }
@@ -169,7 +172,7 @@ impl Execution {
     /// Exit code 0 without a line on stdout: a formatter, a build. A silent exit with another
     /// accepted code means that nothing was found.
     pub fn is_silent_success(&self) -> bool {
-        self.accepted == Some(0) && self.recorded.stdout.lines() == 0
+        self.accepted == Some(0) && evidence::is_blank(&self.recorded.stdout)
     }
 
     /// `exited 101`, `was killed by signal 9` or `exceeded its deadline of 60 s and was
@@ -209,6 +212,7 @@ pub fn execute(
             End::Exited(code) if !preparing && tool.ok_exit().contains(&code) => Some(code),
             _ => None,
         },
+        unread: false,
         recorded,
         preparing,
     };
@@ -228,9 +232,10 @@ pub fn execute(
     }
     let stdout = &execution.recorded.stdout;
     let format = tool.output.unwrap_or_default();
+    let blank = evidence::is_blank(stdout);
     // For `lines` the command chooses which to show: it knows the room.
-    execution.outcome.found = format == OutputFormat::Lines && stdout.lines() > 0;
-    if format == OutputFormat::Lines || stdout.lines() == 0 {
+    execution.outcome.found = format == OutputFormat::Lines && !blank;
+    if format == OutputFormat::Lines || blank {
         return Ok(execution);
     }
     let limit = super::KEPT_BYTES / 1024 / 1024;
@@ -249,9 +254,15 @@ pub fn execute(
         )));
     }
     execution.outcome = read_items(tool, probe, roots, req, &head)?;
+    let items = execution.outcome.items.len();
+    execution.unread = match format {
+        OutputFormat::Json => items == 0 && serde_json::from_slice::<IgnoredAny>(&head).is_err(),
+        _ => items < execution.recorded.stdout.lines(),
+    };
     if tail.is_some() {
         execution.outcome.notes.push(format!(
-            "stdout exceeded {limit} MiB; only its beginning was read"
+            "the matches are those in the first {} MiB of stdout",
+            limit / 2
         ));
     }
     Ok(execution)

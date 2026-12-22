@@ -19,6 +19,7 @@ use serde_json::json;
 use super::Ctx;
 use super::agent;
 use super::args::{CheckArgs, CodeProviderArgs, VerifyArgs};
+use super::cmd_code::shell_word;
 use super::cmd_run::{name_log, output_items, recording_notes};
 use crate::answer::{Answer, Item, MAX_LINES, Source};
 use crate::error::{ErrorCode, KbError, Result};
@@ -271,7 +272,7 @@ pub fn run(ctx: &Ctx, args: &CheckArgs) -> Result<CommandOutput> {
     }
     if unsaved && agent::lines(args.lines) < MAX_LINES {
         // Running the checks again is the last resort: normally the log has all of it.
-        answer.next(format!("kb check --lines {MAX_LINES}"));
+        answer.next(rerun(args));
     }
     if files.is_empty() && !knowledge_changed {
         answer.note("no changed files");
@@ -285,6 +286,15 @@ pub fn run(ctx: &Ctx, args: &CheckArgs) -> Result<CommandOutput> {
         .with_details(json!({ "failed": failed }))
     });
     Ok(agent::output(answer, lines, failure))
+}
+
+/// The same check with more lines. Without its files or base it would check something else
+/// and could succeed.
+fn rerun(args: &CheckArgs) -> String {
+    let base = args.base.iter().flat_map(|base| ["--base", base]);
+    let words = base.chain(args.files.iter().map(String::as_str));
+    let words: String = words.map(|word| format!(" {}", shell_word(word))).collect();
+    format!("kb check --lines {MAX_LINES}{words}")
 }
 
 /// Split `files`, each with the name as it was given, into those of the work tree (with the

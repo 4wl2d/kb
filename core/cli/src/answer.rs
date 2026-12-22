@@ -153,6 +153,9 @@ pub struct Answer {
     /// call to call, so the text names it and JSON has it in `meta.logs`.
     #[serde(skip)]
     pub logs: Vec<(String, String)>,
+    /// The text shows the items by themselves, so that nothing else takes their room.
+    #[serde(skip)]
+    pub bare: bool,
     /// More were found than `total` counts.
     #[serde(skip)]
     pub at_least: bool,
@@ -176,6 +179,7 @@ impl Answer {
             at_least: false,
             ranked: false,
             logs: Vec::new(),
+            bare: false,
         }
     }
 
@@ -212,11 +216,15 @@ impl Answer {
 
     /// Items that fit in `lines` text lines next to what the answer already holds.
     pub fn room(&self, lines: usize) -> usize {
+        let lines = lines.clamp(MIN_LINES, MAX_LINES);
+        if self.bare {
+            return lines;
+        }
         let fixed = 2
             + self.notes.len().min(MAX_NOTES)
             + usize::from(!self.next.is_empty())
             + self.logs.len();
-        lines.clamp(MIN_LINES, MAX_LINES).saturating_sub(fixed)
+        lines.saturating_sub(fixed)
     }
 
     fn shown(&self) -> usize {

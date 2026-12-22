@@ -819,20 +819,23 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   answer with a note. At most 10,000 items are read.
 * **Project capabilities**: `kb run <capability> [ARG...]` routes a capability an `exec`
   tool declares (built-in names and `check`, `doc`, `context`, `run` are reserved) with the
-  same fallback rules and answer; an empty result exits 0. When a command failed and no
-  later tool answers, its output is the answer and the error is `COMMAND_FAILED` (47);
+  same fallback rules and answer; an empty result exits 0, also when another tool of the
+  route failed (a note). When every command that ran failed, the output of the first is the
+  answer and the error is `COMMAND_FAILED` (47);
   `TOOL_UNAVAILABLE` remains for a route of which no command ran to an end. `kb tools`
   lists them with their description; `doctor` warns when one has no available tool.
 * **Project commands** (`run`, `check`) are evidence, not lookups: `process::record` keeps
   the first and last 8 MiB of each stream, never ends a command for its output, waits for
   the command and not for its pipes, and returns the partial output at the deadline.
   `runlog` writes both streams in arrival order to `<cache>/runs/` (directory 0700, files
-  0600, at most 64 MiB each, 30 kept, unredacted; a failure to write is a note).
+  0600, at most 64 MiB each, unredacted; the newest 30 and those of running kb processes
+  stay; a failure to write is a note).
   `tools::evidence` (pure) selects the shown lines: for a failure the diagnostics it
   recognizes and the end, for a success the first quarter and the end, with `omitted` items
-  between them. On Unix kb forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the command's
+  between them. Whatever an answer leaves out makes it name the log. On Unix kb forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the command's
   process group, kills it after three seconds and exits 128 + signal; the deadline and the
-  loss of kb's parent process (not under `nohup` or for a background job) end the group in the same way. On Windows
+  loss of the process that started kb, remembered when kb starts (not under `nohup` or for a
+  background job), end the group in the same way. On Windows
   a command is killed at its deadline, and console events reach it directly.
 * **Answer** (`kb.answer.v1`, the `result` of the agent commands inside `kb.cli.v1`):
   `command`, `subject`, `sources[]` (`id`, `adapter`, `version?`, `state`), `items[]` (`kind`,

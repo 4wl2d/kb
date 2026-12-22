@@ -411,8 +411,10 @@ pub struct Answered {
 }
 
 /// Run a project capability (`kb run`) through its route: the first tool whose command
-/// answers wins. A command that fails or finds nothing hands over to the next tool; when
-/// none answers after a failure, that failure with its output is the result, so that the
+/// answers wins. A command that fails or finds nothing hands over to the next tool. When
+/// none answers, a command that succeeded without finding what was asked counts before one
+/// that failed, and one that still has something to show before the others.
+/// When all that ran failed, the first failure with its output is the result, so that the
 /// command need not run again to see what went wrong. `TOOL_UNAVAILABLE` is left for a
 /// route of which no command ran to an end.
 pub fn answer_exec(
@@ -423,8 +425,8 @@ pub fn answer_exec(
     cache_dir: &Path,
 ) -> Result<Answered> {
     let mut notes: Vec<(&str, String)> = Vec::new();
-    let mut failed = None;
-    let mut empty = None;
+    let mut failed: Option<exec::Execution> = None;
+    let mut empty: Option<exec::Execution> = None;
     for tool in route_for(registry, &request.capability, forced)? {
         if tool.adapter != AdapterKind::Exec {
             continue;
@@ -454,20 +456,24 @@ pub fn answer_exec(
             format!("{} did not find `{}`", tool.id, request.subject)
         };
         notes.push((&tool.id, note));
-        if execution.accepted.is_none() {
-            failed.get_or_insert(execution);
-        } else if execution.is_silent_success() {
-            failed = None;
-            empty = Some(execution);
+        let first = if execution.accepted.is_none() {
+            &mut failed
         } else {
-            empty.get_or_insert(execution);
+            &mut empty
+        };
+        let shows = |of: &exec::Execution| !of.outcome.items.is_empty();
+        if first
+            .as_ref()
+            .is_none_or(|first| !shows(first) && shows(&execution))
+        {
+            *first = Some(execution);
         }
     }
     let attempts = |without: Option<&str>| {
         let others = notes.iter().filter(|(id, _)| Some(*id) != without);
         others.map(|(_, note)| note.clone()).collect::<Vec<_>>()
     };
-    let Some(execution) = failed.or(empty) else {
+    let Some(execution) = empty.or(failed) else {
         return Err(unavailable(&request.capability, attempts(None)));
     };
     // The answer itself says that a command failed, or succeeded without output.

@@ -395,6 +395,47 @@ FAILED (failures=1)
 }
 
 #[test]
+fn a_failure_that_fits_is_shown_completely() {
+    let w = World::new(&[tool("migrate", "exec", "")]);
+    let out = "Running migration 0041_add_index
+Checking foreign keys: 3 orphans in orders
+rolled back
+error: step failed
+  reason: orphans
+
+error: step failed
+  reason: orphans
+   Compiling demo v0.1.0
+* Try:
+";
+    w.prints("migrate", out, "", 1);
+    let text = stdout(&w.kb(&["run", "migrate"]));
+    for line in out.lines().filter(|line| !line.is_empty()) {
+        assert_all(&text, &[&format!("\noutput  {line}\n")]);
+    }
+    assert_all(&text, &["-- 9 of 9\n"]);
+    assert_none(&text, &["omitted"]);
+    // Of a longer output only what a known tool prints as progress is left out first.
+    let rows: String = (0..60).map(|i| format!("row {i}\n")).collect();
+    w.prints("migrate", &(rows + out), "", 1);
+    let text = stdout(&w.kb(&["run", "migrate"]));
+    assert_all(&text, &["3 orphans in orders", " lines omitted"]);
+    assert_none(&text, &["Compiling demo"]);
+}
+
+#[test]
+fn output_of_control_sequences_only_is_no_output() {
+    let w = World::new(&[tool("fmt", "exec", "")]);
+    w.prints("fmt", "\u{1b}[0m\n", "", 0);
+    let text = stdout(&w.kb(&["run", "fmt"]));
+    assert_all(&text, &["note: fmt finished with exit 0 and no output"]);
+    w.prints("fmt", "\u{1b}[0m\n", "\u{1b}[0m\n", 3);
+    let o = w.kb(&["run", "fmt"]);
+    assert_eq!(code(&o), 47);
+    assert_all(&stderr(&o), &["`fmt` exited 3 without output"]);
+}
+
+#[test]
 fn a_command_that_cannot_run_is_still_an_unavailable_tool() {
     let mut silent = tool(
         "status",
@@ -436,7 +477,13 @@ fn a_later_tool_of_the_route_answers_for_a_failed_one() {
     w.prints("second", "", "", 0);
     let o = w.kb(&["run", "owners"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert_all(&stdout(&o), &["owners finished with exit 0 and no output"]);
+    assert_all(
+        &stdout(&o),
+        &[
+            "owners finished with exit 0 and no output",
+            "note: first failed: exited 3: error: no index",
+        ],
+    );
     // When both fail, the first failure is the answer and the other one a note.
     w.prints("second", "", "fatal: broken\n", 4);
     let o = w.kb(&["--json", "run", "owners", "x"]);
@@ -448,6 +495,35 @@ fn a_later_tool_of_the_route_answers_for_a_failed_one() {
         v["result"]["notes"][0],
         "second failed: exited 4: fatal: broken"
     );
+}
+
+#[test]
+fn a_later_tool_that_finds_nothing_answers_for_a_failed_one() {
+    let route =
+        "capabilities = [\"owners\"]\nargs = [\"{args}\"]\nversion_args = []\noutput = \"json\"";
+    let w = World::new(&[tool("first", "exec", route), tool("second", "exec", route)]);
+    let nothing = "{\"items\": [], \"found\": false}\n";
+    for (name, other) in [("first", "second"), ("second", "first")] {
+        w.prints(name, "", "error: no index\n", 3);
+        w.prints(other, nothing, "", 0);
+        let o = w.kb(&["--json", "run", "owners", "x"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let v = json(&o);
+        assert_eq!(v["result"]["sources"][0]["id"], other);
+        assert_eq!(v["result"]["total"], 0);
+        let notes = v["result"]["notes"].to_string();
+        let failure = format!("{name} failed: exited 3: error: no index");
+        assert_all(&notes, &[&failure, &format!("{other} did not find `x`")]);
+        // `{"items": []}` was read: nothing else is in the log.
+        assert!(v["meta"].get("logs").is_none(), "{v}");
+    }
+    // Near misses say more than nothing.
+    let near = "{\"items\": [{\"name\": \"x1\"}], \"found\": false}\n";
+    w.prints("first", nothing, "", 0);
+    w.prints("second", near, "", 0);
+    let v = json(&w.kb(&["--json", "run", "owners", "x"]));
+    assert_eq!(v["result"]["sources"][0]["id"], "second");
+    assert_eq!(items(&v)[0]["name"], "x1");
 }
 
 #[test]
@@ -518,7 +594,7 @@ fn success_without_stdout_is_told_with_its_exit_code() {
     );
     assert_none(&text, &["did not find", "no output"]);
 
-    // Of a quiet build only the end is worth a line.
+    // Of a quiet build only the end is worth a line, and the log has the others.
     w.prints(
         "unit",
         "",
@@ -530,6 +606,7 @@ fn success_without_stdout_is_told_with_its_exit_code() {
         details(&v, "stderr"),
         ["    Finished `dev` profile in 1.2s"]
     );
+    assert_eq!(v["meta"]["logs"][0]["name"], "unit");
 
     // Another accepted code: nothing was found, and the real code is told.
     w.prints("grep", "", "", 1);
@@ -558,6 +635,44 @@ fn success_without_stdout_is_told_with_its_exit_code() {
         v["result"]["notes"][0],
         "meta on stderr: warning: please specify `--format-version` flag explicitly"
     );
+    assert!(v["meta"].get("logs").is_none(), "{v}");
+}
+
+#[test]
+fn an_answer_that_leaves_something_out_names_the_log() {
+    let w = World::new(&[
+        tool("export", "exec", ""),
+        tool("meta", "exec", "output = \"json\""),
+        tool("search", "exec", "output = \"grep\""),
+    ]);
+    // What only looks like progress is shown.
+    let skipped = "Updating index: 3 rows skipped, checksum mismatch";
+    w.prints("export", "exported 97 rows\n", &format!("{skipped}\n"), 0);
+    let text = stdout(&w.kb(&["run", "export"]));
+    assert_all(&text, &[&format!("stderr  {skipped}"), "-- 2 of 2"]);
+    assert_none(&text, &["full output"]);
+    // Cargo's progress is not, whatever the view.
+    let progress = "   Compiling demo v0.1.0\n    Finished `dev` profile in 1.2s\n";
+    w.prints("export", "exported 97 rows\n", progress, 0);
+    for args in [&["run", "export"][..], &["run", "--detail", "export"]] {
+        let text = stdout(&w.kb(args));
+        assert_none(&text, &["Compiling"]);
+        let log = fs::read_to_string(log_path(&text, "export")).unwrap();
+        assert_all(&log, &["exported 97 rows", "Compiling demo"]);
+    }
+    // Text where the registry promises JSON, and lines that are no match.
+    w.prints("meta", &format!("Not a json\n{progress}"), "", 0);
+    let text = stdout(&w.kb(&["run", "meta"]));
+    assert_all(&text, &["meta printed no JSON: Not a json"]);
+    let log = fs::read_to_string(log_path(&text, "meta")).unwrap();
+    assert_all(&log, &["Compiling demo"]);
+    w.prints("search", "a.rs:1:one\n", "", 0);
+    let text = stdout(&w.kb(&["run", "search"]));
+    assert_none(&text, &["full output"]);
+    w.prints("search", "a.rs:1:one\nb.rs is unreadable\n", "", 0);
+    let text = stdout(&w.kb(&["run", "search"]));
+    let log = fs::read_to_string(log_path(&text, "search")).unwrap();
+    assert_all(&log, &["b.rs is unreadable"]);
 }
 
 #[test]
@@ -601,13 +716,26 @@ fn detail_prints_the_lines_themselves() {
     let o = w.kb(&["--json", "run", "--detail", "list"]);
     assert_eq!(json(&o)["result"]["answer"], "kb.answer.v1");
 
+    // As many lines as promised, without anything beside them.
+    let rows = |count: usize| (1..=count).map(|i| format!("{i}\n")).collect::<String>();
+    w.prints("list", &rows(200), "", 0);
+    assert_eq!(stdout(&w.kb(&["run", "--detail", "list"])), rows(200));
+    w.prints("list", &rows(201), "", 0);
+    let text = stdout(&w.kb(&["run", "--detail", "list"]));
+    assert_all(&text, &["-- 199 of 201 lines; list exited 0"]);
+    assert_eq!(
+        text.lines().count(),
+        202,
+        "the log and the count come after"
+    );
+
     // Clipped, and still a success.
     let long: String = (0..1300).map(|i| format!("row {i}\n")).collect();
     w.prints("list", &long, "", 0);
     let o = w.kb(&["run", "--detail", "list", "--", "--all"]);
     assert_eq!(code(&o), 0);
     let text = stdout(&o);
-    assert!(text.lines().count() <= 200);
+    assert_eq!(text.lines().count(), 202);
     assert!(text.starts_with("row 0\nrow 1\n"));
     assert_all(
         &text,
@@ -652,8 +780,22 @@ fn a_log_that_cannot_be_written_is_a_note() {
     assert_eq!(code(&o), 46);
     assert_all(
         &stdout(&o),
-        &["output  lint  one", "next: kb check --lines 200"],
+        &[
+            "output  lint  one",
+            "next: kb check --lines 200 app/Main.kt\n",
+        ],
     );
+    // The suggestion checks the same changes, or it would pass without checking them.
+    write(&w.host.join("app/Two words.kt"), "class Two\n");
+    let o =
+        w.sb.kb(&w.host, &w.args(&["check", "app/Two words.kt"]), &envs);
+    let next = "next: kb check --lines 200 'app/Two words.kt'\n";
+    assert_all(&stdout(&o), &[next]);
+    let snapshot = ["--offline", "--snapshot", "working-tree"];
+    let args = [&snapshot[..], &["check", "--base", "HEAD"]].concat();
+    let o = w.sb.kb(&w.host, &w.args(&args), &envs);
+    assert_eq!(code(&o), 46, "{}", stderr(&o));
+    assert_all(&stdout(&o), &["next: kb check --lines 200 --base HEAD\n"]);
 }
 
 #[test]
@@ -854,6 +996,7 @@ fn check_validates_knowledge_only_when_its_content_changed() {
 mod stopping {
     use super::*;
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -912,6 +1055,17 @@ wait
             command.current_dir(&self.host).args(args);
             common::isolated_env(&mut command, &self.sb.home());
             command.stdout(Stdio::null()).stderr(Stdio::piped());
+            // Whoever runs the tests may ignore signals (nohup, a background job), and kb
+            // and shells honor what they inherit.
+            // SAFETY: signal is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    Ok(())
+                })
+            };
             command
         }
     }
@@ -964,7 +1118,8 @@ wait
 
     #[test]
     fn a_command_ends_when_the_shell_above_kb_is_killed() {
-        let w = World::new(&[tool("job", "exec", "")]);
+        // Long after the test has given up, so that the deadline cannot be what ends it.
+        let w = World::new(&[tool("job", "exec", "timeout_seconds = 3600")]);
         w.script("job", TIDY);
         let kb = common::kb_bin();
         // `; true` keeps the shell as the parent of kb instead of replacing itself.
@@ -994,6 +1149,69 @@ wait
             unsafe { libc::kill(pid, libc::SIGTERM) };
             wait_for("the command to end", || is_gone(pid));
         }
+    }
+
+    #[test]
+    fn a_command_does_not_start_once_the_shell_above_kb_is_gone() {
+        // kb asks for the version of the tool first, and the shell is killed meanwhile.
+        let spec = "capabilities = [\"job\"]\nargs = [\"{args}\"]";
+        let w = World::new(&[tool("job", "exec", spec)]);
+        w.script(
+            "job",
+            "#!/bin/sh
+d=$(dirname \"$0\")
+[ \"$1\" = --version ] || { echo started > \"$d/started\"; exit 0; }
+echo $PPID > \"$d/pid.tmp\"
+mv \"$d/pid.tmp\" \"$d/pid\"
+while [ ! -e \"$d/go\" ]; do sleep 0.05; done
+echo 'job 1.0'
+",
+        );
+        let kb = common::kb_bin();
+        let mut args = vec!["-c", "\"$@\"; true", "sh", kb.to_str().unwrap()];
+        args.extend(w.args(&["run", "job"]));
+        let mut shell = w.command(Path::new("/bin/sh"), &args).spawn().unwrap();
+        let kb = pid_of(&w);
+        signal(&shell, libc::SIGKILL);
+        let mut messages = shell.stderr.take().unwrap();
+        shell.wait().unwrap();
+        write(&w.kb.join("fake/go"), "");
+        // The pipe closes when kb has ended.
+        let mut text = String::new();
+        messages.read_to_string(&mut text).unwrap();
+        wait_for("kb to end", || is_gone(kb));
+        assert_all(&text, &["was stopped by signal 1"]);
+        assert!(!w.kb.join("fake/started").exists());
+    }
+
+    #[test]
+    fn the_log_of_a_running_command_outlives_many_newer_ones() {
+        let w = World::new(&[tool("job", "exec", ""), tool("quick", "exec", "")]);
+        w.script(
+            "job",
+            "#!/bin/sh
+echo 'error: early'
+while [ ! -e \"$(dirname \"$0\")/go\" ]; do sleep 0.05; done
+echo end
+exit 4
+",
+        );
+        w.prints("quick", "done\n", "", 0);
+        let mut kb = w.command(&common::kb_bin(), &w.args(&["run", "job"]));
+        let kb = kb.stdout(Stdio::piped()).spawn().unwrap();
+        wait_for("the log", || !w.logs().is_empty());
+        // Logs of other calls that have ended: no process has this id.
+        for i in 0..40 {
+            let name = format!(".cache/runs/{i:013}-{}-0-quick.log", u32::MAX);
+            write(&w.kb.join(name), "done\n");
+        }
+        assert_eq!(code(&w.kb(&["run", "quick"])), 0);
+        assert!(w.logs().len() <= 31, "old logs are removed");
+        write(&w.kb.join("fake/go"), "");
+        let o = kb.wait_with_output().unwrap();
+        assert_eq!(code(&o), 47);
+        let log = fs::read_to_string(log_path(&stdout(&o), "job")).unwrap();
+        assert_eq!(log, "error: early\nend\n");
     }
 
     #[test]
@@ -1084,7 +1302,12 @@ wait
                 "error: the first line",
                 "output  the last step",
                 " of 900002 ",
+                "note: kb read only the first and last 8 MiB of stderr",
             ],
+        );
+        assert_all(
+            &stderr(&o),
+            &["hint: the log holds the full output: search it"],
         );
         let log = log_path(&text, "job");
         assert!(fs::metadata(&log).unwrap().len() > 17_000_000);
