@@ -1007,7 +1007,8 @@ pub struct ReadArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct CheckArgs {
-    /// Changed files (code-root-relative); default: the work tree's changes against --base
+    /// Changed files, each in the work tree or deleted since HEAD; default: the work tree's
+    /// changes against --base
     #[arg(value_name = "FILE")]
     pub files: Vec<String>,
     /// Base revision for the changed files (default HEAD); also runs declared probes

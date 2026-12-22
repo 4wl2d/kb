@@ -575,6 +575,7 @@ fn check_runs_matching_commands_without_a_shell_and_plan_runs_nothing() {
     assert!(details[0].starts_with("failed (exit 1)"), "{details:?}");
     assert!(details.contains(&"lint: BAD found"), "{details:?}");
 
+    write(&w.host.join("README.md"), "synthetic\n");
     let o = w.kb(&["check", "README.md"]);
     assert_eq!(code(&o), 0);
     assert!(stdout(&o).contains("no command check"));
