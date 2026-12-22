@@ -159,8 +159,18 @@ fn engine_deadline_ends_native_tool_and_removes_frozen_checkout() {
          mv \"$RECORD.tmp\" \"$RECORD\"\n\
          exec sleep 60\n",
     );
-    let error = setup.provider("120", 2).load(&setup.request).unwrap_err();
-    assert_eq!(error.details["kind"], "timeout", "{error}");
+    // The deadline has to leave the native tool time to start, which can take seconds on a
+    // busy machine: when it did not, a longer one is tried.
+    for seconds in [2, 6, 20] {
+        let error = setup
+            .provider("120", seconds)
+            .load(&setup.request)
+            .unwrap_err();
+        assert_eq!(error.details["kind"], "timeout", "{error}");
+        if setup.record.exists() {
+            break;
+        }
+    }
     setup.assert_cleaned_up();
 }
 
