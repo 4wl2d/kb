@@ -16,7 +16,9 @@ use crate::cli::args::{
 };
 use crate::error::{ErrorCode, KbError, Result};
 use crate::output::CommandOutput;
-use crate::versions::{BUILD_FINGERPRINT, ENGINE_VERSION, MANIFEST_PATH};
+use crate::versions::{
+    BUILD_FINGERPRINT, ENGINE_VERSION, MANIFEST_PATH, ReleaseManifest, check_runtime, runtime_hint,
+};
 
 /// A KB checkout as far as engine selection needs it.
 #[derive(Debug, Clone)]
@@ -38,16 +40,7 @@ impl Checkout {
             env.as_deref().map(Path::new),
             global.host.as_deref(),
         )
-        .ok_or_else(|| {
-            KbError::new(
-                ErrorCode::ConfigInvalid,
-                format!(
-                    "no KB checkout here: neither {} nor a directory above it has {MANIFEST_PATH} or .kb/{MANIFEST_PATH}",
-                    cwd.display()
-                ),
-            )
-            .with_hint("run kb inside a KB checkout or a host repository that mounts one at .kb, or pass --root <dir>")
-        })?;
+        .ok_or_else(|| resolve::not_found(cwd, global.host.as_deref()))?;
         Checkout::at(found.dir, found.source)
     }
 
@@ -131,6 +124,7 @@ fn cwd() -> Result<PathBuf> {
 }
 
 fn fingerprint_of(root: &Path) -> Result<String> {
+    engine_sources(root)?;
     stamp::fingerprint(root).map_err(|e| {
         KbError::new(
             ErrorCode::ConfigInvalid,
@@ -140,6 +134,21 @@ fn fingerprint_of(root: &Path) -> Result<String> {
             ),
         )
     })
+}
+
+/// Fail for a checkout that has no engine to hash, build or install.
+fn engine_sources(root: &Path) -> Result<()> {
+    if fingerprint::has_sources(root) {
+        return Ok(());
+    }
+    Err(KbError::new(
+        ErrorCode::ConfigInvalid,
+        format!(
+            "the KB checkout {} has no engine sources (core/cli): it pins its engine only by the versions in {MANIFEST_PATH} and the installed kb serves it",
+            root.display()
+        ),
+    )
+    .with_hint("there is no runtime to build or install; `kb engine info` shows whether this kb serves the checkout, and `kb self update` updates kb"))
 }
 
 pub fn run(global: &GlobalOpts, args: &EngineArgs) -> Result<CommandOutput> {
@@ -192,6 +201,62 @@ fn info(global: &GlobalOpts) -> Result<CommandOutput> {
     });
     match Checkout::locate(&cwd, global) {
         Err(e) => text.push_str(&format!("  checkout: none ({})\n", e.message)),
+        Ok(co) if !fingerprint::has_sources(&co.root) => {
+            // Reading the manifest strictly may fail: it can belong to another release.
+            let problem = std::fs::read_to_string(co.root.join(MANIFEST_PATH))
+                .map_err(|e| KbError::io(MANIFEST_PATH, e))
+                .and_then(|t| ReleaseManifest::parse(&t))
+                .and_then(|m| check_runtime(&m, &co.root))
+                .err();
+            text.push_str(&format!(
+                "  checkout: {} (found by {}), engine {}, no engine sources\n",
+                co.root.display(),
+                co.found_by.as_str(),
+                co.engine_version,
+            ));
+            let runtime = match &problem {
+                None => {
+                    text.push_str("  runtime: pinned by manifest versions, served by this kb\n");
+                    json!({"status": "this-binary", "path": exe, "source": "this-binary"})
+                }
+                Some(e) => {
+                    let hint = runtime_hint(&co.root);
+                    let mismatches = e.details["mismatches"].as_array().cloned();
+                    let mismatches = mismatches.unwrap_or_default();
+                    let mut why: Vec<String> = mismatches
+                        .iter()
+                        .map(|m| {
+                            let s = |k: &str| m[k].as_str().unwrap_or("?").to_string();
+                            format!(
+                                "{} {} vs {} of this kb",
+                                s("field"),
+                                s("manifest"),
+                                s("runtime")
+                            )
+                        })
+                        .collect();
+                    if why.is_empty() {
+                        why.push(e.message.clone());
+                    }
+                    text.push_str(&format!(
+                        "  runtime: pinned by manifest versions, incompatible with this kb ({}); {hint}\n",
+                        why.join(", ")
+                    ));
+                    json!({
+                        "status": "incompatible", "path": Value::Null, "source": "unknown",
+                        "message": e.message, "mismatches": mismatches, "hint": hint,
+                    })
+                }
+            };
+            result["checkout"] = json!({
+                "root": co.root,
+                "found_by": co.found_by.as_str(),
+                "engine_version": co.engine_version,
+                "fingerprint": Value::Null,
+                "pinned_by": "manifest",
+                "runtime": runtime,
+            });
+        }
         Ok(co) => {
             let fp = fingerprint_of(&co.root)?;
             let serving = serving(&store, &co.root, &fp);
@@ -229,6 +294,7 @@ fn info(global: &GlobalOpts) -> Result<CommandOutput> {
                 "found_by": co.found_by.as_str(),
                 "engine_version": co.engine_version,
                 "fingerprint": fp,
+                "pinned_by": "sources",
                 "runtime": {"status": status, "path": path, "source": source},
             });
         }
@@ -274,7 +340,7 @@ pub fn ensure_runtime(
             co.engine_version
         ),
     );
-    let bin = cargo::build(&co.root, fp, None, &target_dir)?;
+    let bin = cargo::build(&co.root, fp, &rustc, None, &target_dir)?;
     // An input edited while cargo ran may or may not be compiled in.
     let after = fingerprint::compute(&co.root)
         .map_err(|e| fail(format!("cannot hash the engine inputs: {e}")))?;
@@ -514,6 +580,7 @@ fn install(global: &GlobalOpts, a: &EngineInstallArgs) -> Result<CommandOutput> 
 fn package(global: &GlobalOpts, a: &EnginePackageArgs) -> Result<CommandOutput> {
     let cwd = cwd()?;
     let co = Checkout::locate(&cwd, global)?;
+    engine_sources(&co.root)?;
     let fail = |msg: String| KbError::new(ErrorCode::PackageFailed, msg);
     let fp = fingerprint::compute(&co.root)
         .map_err(|e| fail(format!("cannot hash the engine inputs: {e}")))?;
@@ -535,6 +602,7 @@ fn package(global: &GlobalOpts, a: &EnginePackageArgs) -> Result<CommandOutput> 
     let bin = cargo::build(
         &co.root,
         &fp,
+        &rustc,
         a.target.as_deref(),
         &cargo::target_dir(&cwd, &co.root),
     )

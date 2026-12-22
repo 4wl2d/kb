@@ -8,7 +8,9 @@
 //! * `prepare` writes only a namespaced ref `refs/kb/upstream/<ref>` (plus objects), a new
 //!   branch `kb-update/<ref>` and a linked worktree under `<cache>/update/`. The main checkout
 //!   (HEAD, index, work tree, other branches, runtime cache) is never modified, conflicts are
-//!   left for manual resolution, repository hooks are disabled and nothing is pushed.
+//!   left for manual resolution, repository hooks are disabled and nothing is pushed. One
+//!   conflict is no decision: the upstream's placeholder `project/README.md`, which `kb init`
+//!   replaced, stays the downstream's own ([`keeps_own`]).
 //! * `abandon` only removes `kb-update/*` branches whose worktree lives under `<cache>/update/`;
 //!   it is a dry-run unless `--apply`, and refuses a worktree with uncommitted, untracked or
 //!   conflicted files unless `--force`.
@@ -24,6 +26,7 @@ use toml_edit::DocumentMut;
 use crate::env::Env;
 use crate::error::{ErrorCode, KbError, Result};
 use crate::git::{Git, check_revision_arg, git_failure, redact};
+use crate::init::PROJECT_README;
 use crate::migrate;
 use crate::model::{ProfileConfig, ProfileLocation, UPSTREAM_FILE, UpstreamConfig};
 use crate::util::PathExt;
@@ -106,6 +109,10 @@ impl EngineRunner for KbRunner {
     }
 
     fn bootstrap(&self, worktree: &Path) -> Result<Option<Output>> {
+        // Without engine sources this kb serves the worktree in-process.
+        if !crate::launcher::fingerprint::has_sources(worktree) {
+            return Ok(None);
+        }
         self.launch(worktree, &["engine", "bootstrap"]).map(Some)
     }
 }
@@ -152,8 +159,11 @@ pub struct MergePrediction {
     pub merge_base: Option<String>,
     /// The KB `HEAD` already contains the upstream commit.
     pub up_to_date: bool,
+    /// Nothing is left to resolve by hand.
     pub clean: bool,
     pub conflicts: Vec<String>,
+    /// Conflicting paths of which `prepare` keeps the downstream's version ([`keeps_own`]).
+    pub resolved: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -238,6 +248,8 @@ pub struct PrepareReport {
     /// KB `HEAD` the branch starts from.
     pub base: String,
     pub upstream: UpstreamInfo,
+    /// Conflicting paths of which the downstream's version was kept ([`keeps_own`]).
+    pub resolved: Vec<String>,
     pub versions: BTreeMap<String, VersionChange>,
     pub schema: SchemaSupport,
     pub steps: Vec<StepReport>,
@@ -424,6 +436,7 @@ pub fn prepare(
             short(&up.info.commit)
         )));
     }
+    let prediction = predict_merge(&up.cache, &repo.head, &up.info.commit)?;
     let versions = version_changes(&env.manifest, &up.manifest);
     let uncommitted = repo.status()?;
 
@@ -477,12 +490,25 @@ pub fn prepare(
         ],
         &no_hooks(),
     )?;
+    let mut resolved = Vec::new();
     if !merge.ok() {
-        let conflicts = unmerged_paths(&wgit)?;
-        if conflicts.is_empty() {
+        let conflicts;
+        (resolved, conflicts) = unmerged_paths(&wgit)?.into_iter().partition(keeps_own);
+        if conflicts.is_empty() && (resolved.is_empty() || !prediction.clean) {
             return Err(fail.error("merge", "git merge", merge.code, &merge.stderr));
         }
-        return Err(conflict_error(&fail, &up.info, &repo.head, conflicts));
+        for path in &resolved {
+            keep_own(&wgit, path)?;
+        }
+        if !conflicts.is_empty() {
+            let base = &repo.head;
+            return Err(conflict_error(&fail, &up.info, base, conflicts, resolved));
+        }
+        let commit = ["commit", "--no-verify", "--quiet", "-m", &message];
+        let o = wgit.output_with(&commit, &no_hooks())?;
+        if !o.ok() {
+            return Err(fail.error("merge", "git commit", o.code, &o.stderr));
+        }
     }
 
     let mut steps = Vec::new();
@@ -577,6 +603,7 @@ pub fn prepare(
         worktree: worktree.display().to_string(),
         base: repo.head.clone(),
         upstream: up.info,
+        resolved,
         versions,
         schema,
         steps,
@@ -790,6 +817,7 @@ pub fn render_check(r: &CheckReport, human: bool) -> String {
     for c in &r.merge.conflicts {
         s.push_str(&format!("    conflict {c}\n"));
     }
+    s.push_str(&render_resolved(&r.merge.resolved));
     if let Some(d) = &r.divergence {
         s.push_str(&format!(
             "  engine divergence: {} path(s), {} declared patch(es)\n",
@@ -811,6 +839,13 @@ pub fn render_check(r: &CheckReport, human: bool) -> String {
     s
 }
 
+fn render_resolved(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("    keeps the downstream's {p}\n"))
+        .collect()
+}
+
 pub fn render_prepare(r: &PrepareReport, human: bool) -> String {
     let mut s = format!(
         "update prepared on branch {} (worktree {})\n  upstream {} = {} merged into {}\n",
@@ -820,6 +855,7 @@ pub fn render_prepare(r: &PrepareReport, human: bool) -> String {
         short(&r.upstream.commit),
         short(&r.base)
     );
+    s.push_str(&render_resolved(&r.resolved));
     s.push_str(&render_versions(&r.versions, human));
     for step in &r.steps {
         s.push_str(&format!(
@@ -1155,31 +1191,36 @@ fn predict_merge(cache: &Git, head: &str, upstream: &str) -> Result<MergePredict
             up_to_date: true,
             clean: true,
             conflicts: Vec::new(),
+            resolved: Vec::new(),
         });
     }
     let o = cache.output(&[
         "merge-tree",
         "--write-tree",
         "--name-only",
-        "--no-messages",
         "-z",
         head,
         upstream,
     ])?;
     match o.code {
         0 | 1 => {
-            let mut names = split_z(&o.stdout);
-            // The first entry is the merged tree id.
-            if !names.is_empty() {
-                names.remove(0);
-            }
-            names.sort();
-            names.dedup();
+            // The merged tree id and the conflicting paths, then an empty field and messages.
+            let end = o.stdout.windows(2).position(|w| w == b"\0\0");
+            let (files, messages) = o.stdout.split_at(end.unwrap_or(o.stdout.len()));
+            let names: BTreeSet<String> = split_z(files).into_iter().skip(1).collect();
+            let (resolved, conflicts): (Vec<_>, Vec<_>) = names.into_iter().partition(keeps_own);
+            // Git also reports conflicts that belong to no file (a directory renamed to
+            // several places), so the paths alone do not tell.
+            let reported = split_z(messages)
+                .iter()
+                .filter(|m| m.starts_with("CONFLICT (") && m.contains("): "))
+                .count();
             Ok(MergePrediction {
                 merge_base,
                 up_to_date: false,
-                clean: o.code == 0,
-                conflicts: names,
+                clean: o.code == 0 || (conflicts.is_empty() && reported == resolved.len()),
+                conflicts,
+                resolved,
             })
         }
         _ => Err(git_failure(&["merge-tree"], &o).with_hint(
@@ -1209,6 +1250,26 @@ fn fetch(git: &Git, from: &str, refspecs: &[&str], protocols: &[String]) -> Resu
             ErrorCode::GitError,
             format!("cannot fetch from `{}`: {}", redact(from), o.stderr.trim()),
         ));
+    }
+    Ok(())
+}
+
+/// The one file whose merge conflict kb settles, for the downstream: the upstream's
+/// placeholder README, which `kb init` replaces with the project's own.
+#[allow(clippy::ptr_arg)] // a predicate for `partition`
+fn keeps_own(path: &String) -> bool {
+    path == PROJECT_README
+}
+
+/// Settle the conflict at `path` with the version of `HEAD`, or its absence there.
+fn keep_own(git: &Git, path: &str) -> Result<()> {
+    if git
+        .output(&["cat-file", "-e", &format!("HEAD:{path}")])?
+        .ok()
+    {
+        git.run(&["checkout", "--quiet", "HEAD", "--", path])?;
+    } else {
+        git.run(&["rm", "--quiet", "--force", "--", path])?;
     }
     Ok(())
 }
@@ -1455,6 +1516,7 @@ fn conflict_error(
     up: &UpstreamInfo,
     base: &str,
     conflicts: Vec<String>,
+    resolved: Vec<String>,
 ) -> KbError {
     let wt = fail.worktree.display().to_string();
     let next = vec![
@@ -1482,6 +1544,7 @@ fn conflict_error(
         "base": base,
         "upstream": up,
         "conflicts": conflicts,
+        "resolved": resolved,
         "next_steps": next,
     }))
     .with_hint(format!(

@@ -702,6 +702,108 @@ fn update_prepare_conflict_keeps_main_checkout_and_abandon_cleans_up() {
     assert_eq!(main_state(&r), before);
 }
 
+/// A downstream made by `kb init` from an upstream that later edits the placeholder
+/// `project/README.md`, which init replaced: the only conflict kb settles itself.
+#[test]
+fn the_placeholder_readme_of_the_upstream_never_blocks_an_update() {
+    const README: &str = "project/README.md";
+    let sb = Sandbox::new();
+    let up = sb.path().join("upstream");
+    sb.init_repo(&up);
+    for f in [".gitignore", "core/release.toml", README] {
+        fs::create_dir_all(up.join(f).parent().unwrap()).unwrap();
+        fs::copy(common::repo_root().join(f), up.join(f)).unwrap();
+    }
+    for dir in ["core/templates", "core/skills"] {
+        copy_dir(&common::repo_root().join(dir), &up.join(dir));
+    }
+    write(&up.join("docs/guide.md"), "guide\n");
+    sb.commit_all(&up, "engine 0.1.0 (synthetic upstream)");
+    let down = sb.path().join("downstream");
+    let (url, downstream) = (up.to_str().unwrap(), down.to_str().unwrap());
+    sb.git(&sb.path(), &["clone", "-q", url, downstream]);
+    let init = ["init", "--name", "Acme", "--namespace", "acme", "--apply"];
+    assert_exit(&kb_json(&sb, &down, &init).0, 0);
+    let config = down.join("project/project.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let local = text.replace("allowed_protocols = [", "allowed_protocols = [\"file\", ");
+    assert_ne!(text, local);
+    fs::write(&config, local).unwrap();
+    let own = sb.commit_all(&down, "initialize the project");
+    let own_readme = fs::read_to_string(down.join(README)).unwrap();
+
+    edit_first_line(&up.join(README), "# project/ (0.2.0)");
+    write(&up.join("core/templates/UPSTREAM-0.2.0.txt"), "change\n");
+    sb.commit_all(&up, "engine 0.2.0 (synthetic upstream)");
+    sb.git(&up, &["tag", "v0.2.0"]);
+    let update = |command: &str, reference: &str, code: i32| {
+        let args = ["update", command, "--upstream", url, "--ref", reference];
+        let (out, v) = kb_json(&sb, &down, &args);
+        assert_exit(&out, code);
+        v
+    };
+    let settled = serde_json::json!([README]);
+    let none = serde_json::json!([]);
+
+    let v = update("check", "v0.2.0", 0);
+    assert_eq!(v["result"]["merge"]["clean"], true, "{v:#}");
+    assert_eq!(v["result"]["merge"]["conflicts"], none);
+    assert_eq!(v["result"]["merge"]["resolved"], settled);
+    let v = update("prepare", "v0.2.0", 0);
+    assert_eq!(v["result"]["resolved"], settled, "{v:#}");
+    let wt = PathBuf::from(v["result"]["worktree"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(wt.join(README)).unwrap(), own_readme);
+    assert!(wt.join("core/templates/UPSTREAM-0.2.0.txt").is_file());
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(sb.git(&wt, &status), "");
+    // The merge is a merge: the next update starts from this upstream commit.
+    let merged = ["merge-base", "--is-ancestor", "v0.2.0", "HEAD"];
+    sb.git(&down, &["fetch", "-q", url, "tag", "v0.2.0"]);
+    sb.git(&wt, &merged);
+
+    // Any other conflict stays with the user, next to the settled one.
+    write(&up.join("docs/guide.md"), "guide of the upstream\n");
+    sb.commit_all(&up, "edit the guide");
+    sb.git(&up, &["tag", "v0.3.0"]);
+    write(&down.join("docs/guide.md"), "guide of the downstream\n");
+    sb.commit_all(&down, "edit the guide");
+    let guide = serde_json::json!(["docs/guide.md"]);
+    let v = update("check", "v0.3.0", 51);
+    assert_eq!(v["result"]["merge"]["clean"], false);
+    assert_eq!(v["result"]["merge"]["conflicts"], guide);
+    assert_eq!(v["result"]["merge"]["resolved"], settled);
+    let v = update("prepare", "v0.3.0", 51);
+    let details = &v["error"]["details"];
+    assert_eq!(details["conflicts"], guide, "{v:#}");
+    assert_eq!(details["resolved"], settled);
+    let wt = PathBuf::from(details["worktree"].as_str().unwrap());
+    let unmerged = ["diff", "--name-only", "--diff-filter=U"];
+    assert_eq!(sb.git(&wt, &unmerged), "docs/guide.md");
+
+    // The downstream's choice also stands when one side removed the file.
+    sb.git(&down, &["reset", "-q", "--hard", &own]);
+    sb.git(&down, &["rm", "-q", README]);
+    sb.commit_all(&down, "no README");
+    let options = ["--branch", "kb-update/removed-here"];
+    let args = ["update", "prepare", "--upstream", url, "--ref", "v0.2.0"];
+    let (out, v) = kb_json(&sb, &down, &[&args[..], &options].concat());
+    assert_exit(&out, 0);
+    assert_eq!(v["result"]["resolved"], settled);
+    let wt = PathBuf::from(v["result"]["worktree"].as_str().unwrap());
+    assert!(!wt.join(README).exists());
+    sb.git(&down, &["reset", "-q", "--hard", &own]);
+    sb.git(&up, &["rm", "-q", README]);
+    sb.commit_all(&up, "no placeholder");
+    sb.git(&up, &["tag", "v0.4.0"]);
+    assert_eq!(
+        update("check", "v0.4.0", 0)["result"]["merge"]["resolved"],
+        settled
+    );
+    let v = update("prepare", "v0.4.0", 0);
+    let wt = PathBuf::from(v["result"]["worktree"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(wt.join(README)).unwrap(), own_readme);
+}
+
 #[test]
 fn update_prepare_custom_branch_can_always_be_abandoned() {
     let r = repos(true);

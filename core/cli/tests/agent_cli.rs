@@ -809,6 +809,43 @@ fn compact_doc_leads_with_a_read_route_for_an_existing_document() {
 }
 
 #[test]
+fn doc_says_what_is_missing_and_suggests_the_whole_definition() {
+    let long = QUERY.replace("\"endLine\": 4", "\"endLine\": 40");
+    let w = World::new(TOOLS);
+    write(&w.kb.join("fake/query.json"), &long);
+    let doc = |subject: &str, more: &[&str]| {
+        let args = ["--offline", "--snapshot", "working-tree", "doc", subject];
+        let out = w.kb(&[&args, more].concat());
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        stdout(&out)
+    };
+    let text = doc("refresh", &[]);
+    let read = "next: kb read app/src/auth/TokenRefresher.kt 1 40";
+    assert!(text.contains(read), "{text}");
+
+    // A path that is not there still names the records of its scope.
+    let absent = "does not exist in this checkout; records are matched by scope only";
+    for path in ["app/src/auth/Gone.kt", "mobile:app/src/auth/Gone.kt"] {
+        let text = doc(path, &[]);
+        assert!(text.contains(absent), "{text}");
+        assert!(text.contains("acme.feature.login"), "{text}");
+        assert!(doc(path, &["--json"]).contains(absent));
+    }
+    for path in ["app/src/auth", "backend:src/api/Gone.kt"] {
+        let text = doc(path, &[]);
+        assert!(!text.contains("does not exist"), "{path}: {text}");
+    }
+
+    let empty = "note: this KB has no knowledge records; use kb find, kb read and kb sym";
+    assert!(!text.contains(empty), "{text}");
+    fs::remove_dir_all(w.kb.join("project/knowledge")).unwrap();
+    for subject in ["refresh", "app/src/auth/Login.kt", "app/src/auth/Gone.kt"] {
+        let text = doc(subject, &[]);
+        assert_eq!(text.matches(empty).count(), 1, "{subject}: {text}");
+    }
+}
+
+#[test]
 fn tools_reports_routes_and_availability() {
     let w = World::new(&TOOLS.replace("{kb}/fake/lint", "{kb}/fake/missing-lint"));
     let o = w.kb(&["--json", "tools"]);

@@ -517,7 +517,11 @@ and path selectors ahead of module and feature matches. Records that cite the pa
 source, test or document are listed with the exact anchors even when their scope does not
 cover the path, so a document leads to the records written from it. Repository-wide
 guidance is listed by id (`guidance` items). Statements are not printed: read them with
-`kb show <id>`, or with `kb context` for the full scoped obligations.
+`kb show <id>`, or with `kb context` for the full scoped obligations. For a symbol the
+suggested `kb read` covers the whole definition, as in `kb sym`. A path that is not in the
+checkout is still answered, with the note `does not exist in this checkout; records are
+matched by scope only`, and a KB without any record says so in the first note and names
+`kb find`, `kb read` and `kb sym` instead; neither changes the exit code.
 
 The `--format human` and `--json` views keep the feature detail selected by
 `context --intent implement` for the path (purpose, invariant statements, contracts, entry

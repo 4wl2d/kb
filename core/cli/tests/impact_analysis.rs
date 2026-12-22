@@ -416,7 +416,23 @@ fn working_tree_mode_includes_staged_unstaged_and_untracked_files() {
     // Commit mode ignores local changes entirely.
     let committed = host_diff(&host, "HEAD", None, false, None).unwrap();
     assert!(committed.files.is_empty());
-    assert_eq!(committed.head, Some(head));
+    assert_eq!(committed.head.as_ref(), Some(&head));
+    // However the same commit is named, the answer is the same.
+    for (base, named) in [
+        ("HEAD", Some("HEAD")),
+        ("main", None),
+        (&head, Some("main")),
+    ] {
+        assert_eq!(
+            host_diff(&host, base, named, false, None).unwrap(),
+            committed
+        );
+    }
+    let unborn = sb.path().join("unborn");
+    sb.init_repo(&unborn);
+    let err = host_diff(&unborn, "HEAD", None, true, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(err.message.contains("base revision `HEAD`"), "{err:?}");
     // The index is untouched: `s.txt` is still the only staged path.
     assert_eq!(sb.git(&host, &["diff", "--cached", "--name-only"]), "s.txt");
 }

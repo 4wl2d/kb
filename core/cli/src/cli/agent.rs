@@ -182,6 +182,11 @@ pub fn knowledge(
             ),
         );
     }
+    // First: an answer keeps few notes, and this one tells where to look instead.
+    if session.build.files == 0 && detail != Detail::Impact {
+        let note = "this KB has no knowledge records; use kb find, kb read and kb sym";
+        answer.notes.insert(0, note.into());
+    }
     match detail {
         Detail::CompactDoc => {
             super::cmd_doc::render_compact_knowledge(&result, &anchored, &ws.roots, answer)

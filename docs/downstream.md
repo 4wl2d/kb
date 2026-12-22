@@ -49,6 +49,19 @@ git remote add origin <your-git-host>/<org>/<kb-repo>.git
 git push -u origin main          # publish the product repository with the full history
 ```
 
+**Without engine sources.** A downstream may drop the engine and keep only `project/`,
+`.gitignore`, `core/release.toml`, `core/templates` and `core/skills` (remove `Cargo.toml`,
+`Cargo.lock`, `rust-toolchain.toml`, `core/cli`, `core/providers` and, if you like, `docs`
+together). Every developer's installed `kb` then reads the KB directly: no runtime is built
+or installed, and `core/release.toml` pins only the contract versions, not the exact engine
+([architecture.md](architecture.md), section 9). `core/templates` and `core/skills` must
+stay at the release that `core/release.toml` names: `kb propose begin` and
+`kb integrate --generate` read them. Keep `install.sh` as well when CI uses the shipped
+templates (they install that release with it). `kb engine bootstrap` and `kb engine install`
+do not apply. `kb update prepare` runs its steps with the installed `kb`, and every engine
+file you removed and the upstream changed is a conflict (remove it again); moving these
+files to a newer release by hand, in one reviewed change, does the same.
+
 `origin` must be the product repository: it is the approved source that every knowledge
 query checks. The `upstream` remote is only a convenience; `kb update` takes the upstream
 URL explicitly.
@@ -93,7 +106,9 @@ level of the current directory (or `--host`), or the superproject when you run i
 KB submodule itself. The registry repo of the host comes from `.kb.toml repo = "<id>"` or
 from matching the host's remote URLs against `remotes` in `project/registry/repos.toml`
 (scheme, credentials and a trailing `.git` are ignored). Linked worktrees of a host are
-supported.
+supported: mount the KB in each of them (`git submodule update --init -- .kb`), or name one
+checkout for all with `--root` or `KB_ROOT`. A linked worktree that lies inside the host's
+own directory does not take the KB of the enclosing checkout by itself.
 
 ### 4.1 Git submodule (conventional `.kb`)
 
@@ -413,7 +428,9 @@ update check: upstream v0.1.1 = 323c06a5ab5e (from <...>/upstream)
   `project/upstream.toml` and commits. The main checkout (HEAD, index, work tree, other
   branches, runtime) is not modified and nothing is pushed. Conflicts stop with
   `UPDATE_CONFLICT` and leave the worktree for manual resolution; kb never resolves
-  semantic conflicts. A failing step stops with `UPDATE_FAILED` (53).
+  semantic conflicts. The one exception carries no decision: `project/README.md`, the
+  upstream's placeholder that `kb init` replaced, stays as it is in your `HEAD`; `check`
+  and `prepare` list it as `resolved`. A failing step stops with `UPDATE_FAILED` (53).
 * Then: review `git diff HEAD...kb-update/<ref>`, push the branch yourself, open a merge
   request (the `kb-knowledge` CI runs), merge after review, and remove the worktree
   (`git worktree remove`).

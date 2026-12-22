@@ -193,8 +193,8 @@ report types and integration tests. Members listed as "+ `snapshot`" carry prove
 | `impact` | `repo`, `diff` (`base`, `head`, `merge_base`, `working_tree`), `files[]`, `affected[]`, `unknown_coverage[]`, `stale_anchors[]`, `summary`, `kb_change`, `kb_pointer`, `kb_submodule`, `notes[]`, `check` (verdict with `--check` or `--statement`, else `null`) + `snapshot` | `IMPACT_UNACKNOWLEDGED` with `--check`; hard: `USAGE` without `--base`/`--working-tree`, `NOT_FOUND` without a host; a malformed statement is a hard `IMPACT_UNACKNOWLEDGED` with `--check`, else `INVALID_INPUT` |
 | `integrate` | `level` (`kb` with `--generate`, `host` otherwise), `mode` (`dry-run`/`check`/`apply`), `harnesses`, `kb_path`, `engine_version`, `skill_protocol`, `changes[]`, `summary`, `clean`; host level adds `host`, `lock`, `warnings` | `DRIFT_DETECTED` with `--check`, `CONFLICT` with `--apply`; hard `INVALID_INPUT` when no host is found |
 | `migrate` | dry-run: `mode`, `config`, `current`, `target`, `oldest_supported`, `pending`, `migrations[]`, `files[]`; `--apply`: `mode`, `config`, `target`, `written[]`, `up_to_date`, `skipped[]` | hard: `UNSUPPORTED_SCHEMA_VERSION`, `MIGRATION_FAILED` |
-| `update check` | `upstream` (`url`, `reference`, `commit`), `head`, `versions`, `schema`, `merge` (`clean`, `conflicts`, `merge_base`, `up_to_date`), `divergence`, `uncommitted`, `notes` | `UPDATE_CONFLICT`, `UNSUPPORTED_SCHEMA_VERSION`; `--offline` is `INVALID_INPUT` |
-| `update prepare` | `branch`, `worktree`, `base`, `upstream`, `versions`, `schema`, `steps[]` (`bootstrap`, `migrate`, `integrate`, `validate`), `commits[]`, `changes`, `uncommitted`, `notes`, `next_steps` | hard: `UPDATE_CONFLICT`, `UPDATE_FAILED`, `INVALID_INPUT` (branch not under `kb-update/`, branch or worktree exists); `next_steps` and the hints name `kb update abandon <branch> --apply` for discarding |
+| `update check` | `upstream` (`url`, `reference`, `commit`), `head`, `versions`, `schema`, `merge` (`clean`, `conflicts`, `resolved` (conflicts settled for the downstream: only `project/README.md`), `merge_base`, `up_to_date`), `divergence`, `uncommitted`, `notes` | `UPDATE_CONFLICT`, `UNSUPPORTED_SCHEMA_VERSION`; `--offline` is `INVALID_INPUT` |
+| `update prepare` | `branch`, `worktree`, `base`, `upstream`, `resolved[]` (as for `update check`), `versions`, `schema`, `steps[]` (`bootstrap`, unless the worktree has no engine sources, `migrate`, `integrate`, `validate`), `commits[]`, `changes`, `uncommitted`, `notes`, `next_steps` | hard: `UPDATE_CONFLICT`, `UPDATE_FAILED`, `INVALID_INPUT` (branch not under `kb-update/`, branch or worktree exists); `next_steps` and the hints name `kb update abandon <branch> --apply` for discarding |
 | `update divergence` | `revision`, `reference`, `url`, `engine_paths`, `diverged[]`, `patched[]`, `unused_patches[]` | `ENGINE_DIVERGED` |
 | `update abandon` | `mode` (`dry-run`/`apply`), `branch`, `commit`, `worktree`, `dirty` (number of `git status` entries of the worktree, `null` when its directory is missing), `commits_not_in_head` | dry-run unless `--apply`; hard: `NOT_FOUND`, `INVALID_INPUT` (not a `kb-update/*` branch, worktree outside `.cache/update/` or locked), `CONFLICT` with `--apply` when the worktree has uncommitted, untracked or conflicted files (`details` `{branch, worktree, dirty}`; `--apply --force` discards them), `USAGE` for `--force` without `--apply` |
 | `schema` | `dir`, `schemas[]`, `in_sync`, `drift[]`; with `--write`: `dir`, `schemas[]`, `changes[]` | `DRIFT_DETECTED` only with `--check` |
@@ -265,13 +265,13 @@ as `validate` diagnostics and as the context reason `SNAPSHOT_INVALID`, not as a
 | `IMPACT_UNACKNOWLEDGED` | 44 | checks | affected knowledge or unknown coverage has no valid `kb-impact` acknowledgement | add or fix the block in the MR description |
 | `CONFLICT` | 45 | checks | generated files or managed blocks were edited outside kb (`integrate --apply`), or an update worktree has uncommitted, untracked or conflicted files (`update abandon --apply`); nothing was written or removed | move the edits into the KB, or keep what matters and re-run with `--apply --force` after review |
 | `CHECKS_FAILED` | 46 | checks | a configured check command failed or could not start, changed knowledge has validation errors, or a declared probe failed (`check`; the answer is printed) | read the `output` lines of the failed check and fix the cause; never edit `tools.toml` to silence a check |
-| `RUNTIME_INCOMPATIBLE` | 50 | runtime/update | the running binary does not match the checkout's `core/release.toml`, or a runtime does not report the fingerprint it was selected for | run plain `kb` (`kb engine info`); replace the runtime with `kb engine bootstrap` or `kb engine install` |
+| `RUNTIME_INCOMPATIBLE` | 50 | runtime/update | the running binary does not match the checkout's `core/release.toml`, a runtime was built from other sources than it was selected for, or a runtime keeps starting `kb` again | run plain `kb` (`kb engine info`); replace the runtime with `kb engine bootstrap` or `kb engine install`; for a KB checkout without engine sources update kb (`kb self update`) or the manifest |
 | `UPDATE_CONFLICT` | 51 | runtime/update | merging the upstream ref conflicts (predicted by `check`, left in the worktree by `prepare`) | resolve in the update worktree, or discard it with `kb update abandon <branch> --apply --force` (the conflicted files count as uncommitted) |
 | `MIGRATION_FAILED` | 52 | runtime/update | a migration transform or verification failed; nothing was written | report the listed files |
 | `UPDATE_FAILED` | 53 | runtime/update | a step of `update prepare` failed; the worktree is kept | inspect `details.output`, fix there, or discard with `kb update abandon <branch> --apply` (add `--force` for uncommitted changes) |
 | `RUNTIME_NOT_BOOTSTRAPPED` | 54 | runtime/update | no runtime serves the checkout's engine fingerprint (first use, an engine edit, or a checkout moved to another engine); normal commands never build or download one (unless `KB_AUTO_BOOTSTRAP=1`) | `kb engine install` (release runtime) or `kb engine bootstrap` (source build); `details` names the checkout, its engine and the running kb |
 | `BOOTSTRAP_FAILED` | 55 | runtime/update | the source build failed, cargo is missing, the engine inputs changed during the build, or the built binary failed the smoke test (it must report this `engine_version` and fingerprint); an earlier runtime is unchanged | read the build output; bootstrap again once edits are finished |
-| `TOOLCHAIN_MISMATCH` | 56 | runtime/update | `rustc` (as selected in the checkout) is not the pinned `rust_toolchain` (a warning instead when `KB_ALLOW_TOOLCHAIN_MISMATCH=1`) | install the pinned toolchain (rustup reads `rust-toolchain.toml`) |
+| `TOOLCHAIN_MISMATCH` | 56 | runtime/update | `rustc` (as selected in the checkout) is not the pinned `rust_toolchain` and rustup does not have that release installed either (a warning instead when `KB_ALLOW_TOOLCHAIN_MISMATCH=1`) | install the pinned toolchain (`rustup toolchain install <version>`); kb never installs one |
 | `ARTIFACT_INVALID` | 57 | runtime/update | a release archive failed verification (digest, entries, `BUILD-INFO`, smoke test), or no archive exists for this platform; the active runtime or installed kb is unchanged | never bypass the digest; for engine patches use `kb engine bootstrap` |
 | `PACKAGE_FAILED` | 58 | runtime/update | `kb engine package` could not build, smoke-test or write the archive | read the message |
 | `GIT_ERROR` | 60 | environment | a Git command failed or the repository state changed mid-command | read the (credential-redacted) message; retry |
@@ -349,10 +349,15 @@ is the default of `--snapshot auto`, and its `repo`/`pin` feed host identificati
 
 ## Engine selection and the environment
 
+The checkout is `--root`, else `KB_ROOT`, else the nearest directory upwards from the current
+directory (then from `--host`) that is a KB checkout or mounts one at `.kb`; the search ends
+at the top of a linked work tree that lies inside another checkout (`CONFIG_INVALID` when
+that work tree has no KB of its own).
+
 Before a command runs, `kb` selects the engine that reads the checkout (architecture §9): the
-running binary when it was built from the checkout's engine sources, else the runtime of that
-fingerprint, which then runs the command in place of the started process (its exit code is
-the command's exit code). Failures of this step are protocol errors of the requested command:
+running binary when it was built from the checkout's engine sources or the checkout has none,
+else the runtime of that fingerprint, which then runs the command in place of the started
+process (its exit code is the command's exit code). Failures of this step are protocol errors of the requested command:
 in JSON mode stdout carries one envelope (`command` is the subcommand named in the
 arguments), in text mode `error[<CODE>]: ...` goes to stderr. `kb engine ...` and
 `kb self ...` are always handled by the started `kb`; their results use the same envelope
@@ -392,7 +397,8 @@ again) and `KB_NOT_INSTALLED` (50, no `kb` on PATH).
 * A snapshot whose `core/release.toml` has a different `engine_version`, `document_schema`,
   `index_schema` or `protocol` than the running engine fails with `UPDATE_REQUIRED`
   (`details.mismatches`); a runtime that differs from the checkout's own manifest (including
-  `skill_protocol`) fails with `RUNTIME_INCOMPATIBLE`.
+  `skill_protocol`) fails with `RUNTIME_INCOMPATIBLE`. In a KB checkout without engine
+  sources neither compares `engine_version` (architecture §9).
 * The schema files are generated from the Rust model (`kb schema --write`) and drift-checked
   by `kb schema --check` and the test suite; see
   [maintainer-guide.md](maintainer-guide.md#regenerating-schemas).

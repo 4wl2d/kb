@@ -637,7 +637,13 @@ fn incompatible_engine_on_the_remote_requires_update_before_reading_knowledge() 
             ("project/project.toml", "this is not toml ["),
         ],
     );
+    // Without engine sources in the checkout the engine version alone is no obstacle: the
+    // revision is read, down to its broken config.
     let env = w.env();
+    let e = err_of(resolve(&env, None, SelectionRequest::Auto, false));
+    assert_eq!(e.code, ErrorCode::ConfigInvalid);
+    // A checkout with engine sources reads only snapshots of exactly its engine.
+    write(&w.kb.join("core/cli/Cargo.toml"), "# engine sources\n");
     let e = err_of(resolve(&env, None, SelectionRequest::Auto, false));
     assert_eq!(e.code, ErrorCode::UpdateRequired);
     assert_eq!(e.details["revision"], c2.as_str());
@@ -1068,14 +1074,96 @@ fn unusable_mirror_is_set_aside_and_rebuilt() {
     write(&mirror.join("garbage"), "not a repository");
     let snap = resolve(&env, None, SelectionRequest::Auto, false).unwrap();
     assert_eq!(snap.info.revision.as_deref(), Some(w.c1.as_str()));
-    let names: Vec<String> = fs::read_dir(w.cache.join("git"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        names.iter().any(|n| n.contains(".git.unusable-")),
-        "{names:?}"
+    let set_aside = || {
+        fs::read_dir(w.cache.join("git"))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".git.unusable-")
+            })
+            .count()
+    };
+    assert_eq!(set_aside(), 1);
+    // Offline too: the approved tip then comes from the checkout's tracking ref.
+    fs::remove_file(mirror.join("HEAD")).unwrap();
+    let snap = resolve(&env, None, SelectionRequest::Auto, true).unwrap();
+    assert_eq!(snap.info.revision.as_deref(), Some(w.c1.as_str()));
+    assert_eq!(set_aside(), 2);
+    // A failing fetch alone does not cost the mirror.
+    fs::rename(&w.origin, w.sb.path().join("away.git")).unwrap();
+    let e = err_of(resolve(&env, None, SelectionRequest::Auto, false));
+    assert_eq!(e.code, ErrorCode::FreshnessUnverified);
+    assert_eq!(set_aside(), 2);
+}
+
+/// A warm reading command starts three Git processes in the mirror: the fetch, the lookup of
+/// the tip it recorded and one read of the manifest and the profile config.
+#[cfg(unix)]
+#[test]
+fn a_warm_read_checks_freshness_with_three_mirror_processes() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let bin = w.sb.path().join("bin");
+    let log = w.sb.path().join("git.log");
+    write(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
     );
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let path = path.unwrap();
+    let read = || {
+        let _ = fs::remove_file(&log);
+        let envs = [
+            ("PATH", path.to_str().unwrap()),
+            ("KB_CACHE_DIR", s(&w.cache)),
+        ];
+        let args = [
+            "--json",
+            "context",
+            "--intent",
+            "implement",
+            "--task",
+            "token",
+        ];
+        let o = w.sb.kb(&w.kb, &args, &envs);
+        let v = common::json(&o);
+        assert!(v["result"].is_object(), "{v:#}");
+        let mirror: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("--git-dir"))
+            .map(|l| {
+                let known = ["fetch", "rev-parse", "cat-file", "ls-tree"];
+                let word = l.split(' ').find(|w| known.contains(w));
+                word.unwrap_or(l).to_string()
+            })
+            .collect();
+        (v["result"]["snapshot"].clone(), mirror)
+    };
+    let (cold, _) = read();
+    let (warm, processes) = read();
+    assert_eq!(processes, ["fetch", "rev-parse", "cat-file"]);
+    assert!(warm["content_digest"].is_string(), "{warm:#}");
+    assert_eq!(warm, cold);
+    // The tip is read after every fetch, so a new revision is never missed; going back to
+    // one that is still in the mirror moves the approved ref back too.
+    let c2 = w.push_approved("newer", &[("project/README.md", "Synthetic\n")]);
+    let (newer, _) = read();
+    assert_eq!(newer["revision"], c2.as_str());
+    assert_eq!(newer["freshness"], "verified");
+    w.sb.git(&w.origin, &["update-ref", "refs/heads/main", &w.c1]);
+    let (back, _) = read();
+    assert_eq!(back, warm);
 }
 
 // ---------------------------------------------------------------------------------------

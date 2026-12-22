@@ -191,6 +191,10 @@ Reading commands never build, install or switch engines and never regenerate ski
 mismatch of the caller's `--skill-protocol` is a separate error, `SKILL_OUTDATED` (exit 23):
 the running agent must re-read the skill or start a new session.
 
+A KB checkout without engine sources ([architecture.md](architecture.md), section 9) is read
+by the installed `kb`; for it only the contract versions count, a different `engine_version`
+alone is no mismatch.
+
 `kb doctor` checks this ahead of time (check `snapshot-engine`): it reads `core/release.toml`
 of the approved tip and of the host pin from the mirror (never the KB checkout) and fails
 when the revision `--snapshot auto` selects needs another engine, warns when only the other
@@ -230,8 +234,9 @@ the mirror:
 | `refs/kb/local/tracking` | the checkout's remote-tracking tip, copied for offline use |
 | `refs/kb/selected/<sha>` | pinned or explicit revisions copied into the mirror |
 
-Mirror commands run without hooks and without automatic gc. An unusable mirror directory is
-moved aside (`<id>.git.unusable-<unique>`) and recreated. The mirror only grows; there is no
+Mirror commands run without hooks and without automatic gc. When a fetch fails, or offline no
+approved tip is found, and Git cannot use the mirror directory at all, it is moved aside
+(`<id>.git.unusable-<unique>`) and recreated, and the fetch is repeated once. The mirror only grows; there is no
 pruning command. The downstream `.gitignore` must ignore `.cache/`.
 
 ## Proposal overlay

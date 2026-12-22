@@ -211,7 +211,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<CommandOutput> {
         cli.global.host.as_deref(),
         cli.global.quiet,
     )?;
-    check_runtime(&env.manifest)?;
+    check_runtime(&env.manifest, &env.kb_root)?;
     let ctx = Ctx {
         env,
         global: cli.global,

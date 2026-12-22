@@ -16,7 +16,8 @@ the same way in every repository, on Windows, Linux and macOS.
 * `kb` is one native binary, installed once per user. It is both the engine and the engine
   selector. On every invocation it finds the KB checkout (`--root`, `KB_ROOT`, else the
   nearest directory from the current directory, then from `--host`, upwards that has
-  `core/release.toml` or mounts a checkout at `.kb`), computes the checkout's engine
+  `core/release.toml` or mounts a checkout at `.kb`, but not beyond the top of a linked work
+  tree that lies inside another checkout), computes the checkout's engine
   fingerprint (the definition of ADR 0006, with CRLF hashed as LF and `core/cli/build.rs` as
   an input when it exists) and:
   * runs the command in-process when it was built from exactly those engine sources (every
@@ -29,11 +30,15 @@ the same way in every repository, on Windows, Linux and macOS.
     passed on);
   * fails with `RUNTIME_NOT_BOOTSTRAPPED` (exit 54) when no runtime exists. Normal commands
     never build or download an engine, unless `KB_AUTO_BOOTSTRAP=1` (CI).
-  Checkouts without complete engine sources are pinned only by the versions in their
-  manifest, which the engine checks (`RUNTIME_INCOMPATIBLE`); they run in-process.
+  Checkouts without engine sources are a supported mode for a downstream that carries
+  knowledge only: they run in-process in the installed `kb`. Their manifest pins the
+  contract versions (document schema, protocol, index schema, skill protocol), which the
+  engine checks (`RUNTIME_INCOMPATIBLE`); `engine_version` may differ, because there is no
+  engine in the checkout that could differ from the one that runs.
 * `kb engine bootstrap|install|package|info|fingerprint` replace the `--kbw-*` flags.
   `bootstrap` builds from source with the pinned toolchain (`cargo build --release --locked
-  -p kb`) and activates by rename; `install` verifies a release archive (digest from
+  -p kb`; through `rustup run` where another `rustc` comes first on PATH, never installing a
+  toolchain) and activates by rename; `install` verifies a release archive (digest from
   `SHA256SUMS` of the checkout's release, or an explicit `--sha256`), its entries, its
   `BUILD-INFO` (engine version, target, fingerprint) and a smoke run before activation.
   Runtimes are content-addressed, so one store serves every checkout on the machine.
@@ -59,7 +64,12 @@ the same way in every repository, on Windows, Linux and macOS.
 
 * The invariant of ADR 0001 is kept: knowledge is read by the engine built from its
   checkout's own engine sources, now selected by `kb` instead of being started by a
-  per-checkout launcher. A downstream still carries the engine with its knowledge.
+  per-checkout launcher. A downstream normally carries the engine with its knowledge; one
+  without engine sources gives up that exact pin for a smaller checkout, and everyone who
+  reads it needs an installed `kb` of matching contract versions.
+* Taking the KB of an enclosing checkout for a linked work tree would answer from another
+  revision than the work tree pins, without a word. The error costs one submodule
+  checkout or `--root`; submodules and clones inside a host still use the host's KB.
 * One spelling everywhere: generated skills call `kb` (`kb --root <kb_path>` when the KB is
   not mounted at `.kb`); CI templates install `kb` with `core/templates/ci/install-kb.sh`
   (the checkout's release, else a source build).
@@ -70,7 +80,7 @@ the same way in every repository, on Windows, Linux and macOS.
   `PACKAGE_FAILED` 58, `DOWNLOAD_FAILED` 66); codes are added, none changes.
 * Updating the installed `kb` (`kb self update`) and upgrading a downstream to a newer
   upstream (`kb update`) stay separate operations. A newer installed `kb` never changes
-  which engine reads a checkout.
+  which engine reads a checkout that has engine sources.
 * The installers download over HTTPS and verify SHA-256 digests from the same release; they
   do not verify signatures. `install.sh`/`install.ps1` are part of the reviewed engine
   sources, so CI jobs run the checkout's copy rather than a fetched script.

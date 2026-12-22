@@ -449,7 +449,11 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   `GIT_TERMINAL_PROMPT=0`, `protocol.allow=never` plus the configured allowed protocols,
   `--no-tags --no-recurse-submodules --no-write-fetch-head`. Fetches into one mirror run one
   at a time across processes (advisory lock `kb-fetch.lock` in the mirror). Failure →
-  `FRESHNESS_UNVERIFIED`.
+  `FRESHNESS_UNVERIFIED`. The tip is always read from the ref the fetch wrote, never
+  inferred from an object the mirror already has. A warm call costs three processes in the
+  mirror (fetch, tip, manifest and profile config); whether Git can use the mirror at all is
+  checked only after one of its commands failed, and the content digest of a snapshot is
+  stored with it in the index.
   No TTL, no automatic offline fallback. `--offline` uses the last fetched approved revision
   (mirror), else (for `refs/heads/*` approved refs) the KB checkout's remote-tracking ref,
   and reports `freshness = unverified`.
@@ -463,7 +467,8 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   reading commands: no pull/merge/rebase/reset/checkout/stash/submodule update.
 * **Engine compatibility**: before interpreting a snapshot, kb reads `core/release.toml` at
   that revision; a different `engine_version`, `document_schema`, `index_schema` or `protocol`
-  → `UPDATE_REQUIRED`. `kb doctor` (check `snapshot-engine`) applies the same test to the
+  → `UPDATE_REQUIRED` (for a KB checkout without engine sources, §9, `engine_version` may
+  differ). `kb doctor` (check `snapshot-engine`) applies the same test to the
   approved tip and the host pin from the mirror: `fail` for the revision `--snapshot auto`
   selects, `warn` for the other, `skip` when neither is known.
 * **Snapshot key** = sha256 over profile, profile config path, normalized source identity,
@@ -575,8 +580,15 @@ invocation first selects the engine that reads the checkout:
 
 * **Checkout.** `--root <dir>`, else `KB_ROOT`, else the nearest directory from the current
   directory upwards (then from `--host` upwards) that has `core/release.toml` or mounts a
-  checkout at `.kb` (`.kb/core/release.toml`). `kb engine ...`, `kb self ...`, top-level
-  `--help`/`--version` and invocations outside any checkout run in the started binary.
+  checkout at `.kb` (`.kb/core/release.toml`). A linked Git work tree (`git worktree add`)
+  that lies inside another checkout ends the search at its top: it is a checkout of its own
+  that may need another KB revision, so the KB of the enclosing checkout is not used for it
+  silently. The error (`CONFIG_INVALID`) names that KB; `--root`, `KB_ROOT` and `--host`
+  still select it. Submodules and clones inside a host keep finding the host's KB. kb reads
+  this from the repository's files and searches on as before where that is not conclusive
+  (an unusual repository configuration; always on Windows). `kb engine ...`, `kb self ...`,
+  top-level `--help`/`--version` and invocations outside any checkout run in the started
+  binary.
 * **Fingerprint.** SHA-256 over the byte-sorted lines `<sha256>  <path>\n` of the engine
   build inputs: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `core/release.toml`,
   `core/cli/Cargo.toml`, `core/cli/build.rs` (when present) and the regular files under
@@ -592,10 +604,27 @@ invocation first selects the engine that reads the checkout:
   runtime the retired launcher built in the checkout (`<root>/.cache/runtime/<fp>/kb`), in
   place of the process: `exec` on Unix; on Windows a child with inherited standard streams
   whose exit status is passed on (Ctrl+C reaches the child; the parent outlives it). The
-  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`; a runtime that does not report the
-  fingerprint it was selected for fails with `RUNTIME_INCOMPATIBLE` instead of selecting
-  again. A checkout without complete engine sources is pinned only by its manifest's
-  versions, which the engine checks (`RUNTIME_INCOMPATIBLE`), and runs in-process.
+  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`. A `kb` that is itself the runtime
+  selected for the checkout but was built from other sources fails with
+  `RUNTIME_INCOMPATIBLE` instead of starting itself again. Engines from before that
+  variable hand it on to the programs they start, so a `kb` found with it set selects as
+  usual and counts (`<fingerprint>:<n>`); after 5 selections in a row it stops with the same
+  error, which ends a runtime that is only a script calling `kb`.
+* **Checkouts without engine sources** hold the project layer (`project/`, `.gitignore`),
+  `core/release.toml`, `core/templates` and `core/skills`, but no `core/cli`, `Cargo.toml`,
+  `Cargo.lock` or `rust-toolchain.toml`. They have no fingerprint and no runtime: the
+  installed `kb` serves them in-process, and they pin it only by the versions in
+  `core/release.toml`. The contract versions (`document_schema`, `protocol`, `index_schema`,
+  `skill_protocol`) must equal the running engine's, or every command fails with
+  `RUNTIME_INCOMPATIBLE`; `engine_version` may differ, for the checkout and for the
+  snapshots it reads (§6). `kb engine info` reports `pinned_by: "manifest"` with the runtime
+  status `this-binary` or `incompatible` (and the `mismatches`); `engine bootstrap`,
+  `install`, `package` and `fingerprint` have nothing to work on and say so
+  (`CONFIG_INVALID`); `kb doctor` skips the engine divergence, and the skill bundle when
+  `core/skills` is missing too. Without `core/templates` or `core/skills`, `propose begin`
+  and `integrate --generate` fail with `NOT_FOUND`. The generated bundle names the
+  `engine_version` of the manifest, whichever `kb` renders it. A checkout with only part of
+  the engine sources also runs in-process, but under the exact rule.
 * **Store.** `KB_RUNTIME_DIR`, else `%LOCALAPPDATA%\kb\runtime` (Windows),
   `$XDG_DATA_HOME/kb/runtime` when set, `~/Library/Application Support/kb/runtime` (macOS)
   or `~/.local/share/kb/runtime`. Runtimes are content-addressed (`<fp>/{kb,BUILD-INFO}`),
@@ -604,9 +633,11 @@ invocation first selects the engine that reads the checkout:
 Runtimes are created only by explicit actions, always handled by the started `kb`:
 
 * `kb engine bootstrap` builds from source (`cargo build --release --locked -p kb` in the
-  checkout, pinned toolchain checked through `rustc -vV` in the checkout, `SDKROOT` set on
-  macOS) into `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value
-  is resolved against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
+  checkout, pinned toolchain checked through `rustc -vV` in the checkout; when the `rustc`
+  on PATH is another release but rustup has the pinned one installed, both run through
+  `rustup run <release>`, and no toolchain is ever installed; `SDKROOT` set on macOS) into
+  `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value is resolved
+  against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
   sources, fails (`BOOTSTRAP_FAILED`) if the inputs changed during the build, smoke-runs
   `kb --root <empty dir> --json version` (it must report this `engine_version` and
   fingerprint), writes `BUILD-INFO` and activates by rename.
@@ -626,7 +657,8 @@ Normal commands never build or install an engine: when no runtime serves the fin
 (first use, an engine edit, or a checkout moved to another engine) they fail with
 `RUNTIME_NOT_BOOTSTRAPPED` (exit 54). `KB_AUTO_BOOTSTRAP=1` opts in to implicit source
 builds (CI). `kb update prepare` bootstraps the target engine of its update worktree as an
-explicit, reported step (this `kb` with the worktree as root).
+explicit, reported step (this `kb` with the worktree as root); a worktree without engine
+sources needs none.
 
 Releases (`.github/workflows/release.yml`) carry `kb-<version>-<target>.tar.gz` for
 `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and
@@ -854,7 +886,8 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   feature detail: registry features in scope, the feature record's purpose, invariant
   statements, contracts, the feature record's `source` anchors as entry points, boundaries
   as limits, gaps and decisions, with policies that also apply as a note. Incomplete
-  knowledge becomes a note; the knowledge source names the revision, freshness and
+  knowledge, a KB without records and a path that is not in the checkout (its records are
+  matched by scope only) become notes; the knowledge source names the revision, freshness and
   completeness. `doc` exits 0 unless the subject cannot be resolved; it is orientation,
   `context` remains the obligation contract.
 * **`impact <symbol>`**: the routed dependents (the target itself excluded), then the
