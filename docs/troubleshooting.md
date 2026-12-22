@@ -354,8 +354,8 @@ nothing is written:
 * **Not this error**: a tool that runs but does not find the symbol hands over to the next
   one, and when none finds it the command prints its best answer and exits 16 (`NOT_FOUND`).
 * **`codegraph sync did not finish in N s`**: the index has more to catch up with than one
-  lookup may take. Run the command the message names once, or raise the tool's
-  `timeout_seconds`. `codegraph sync exited 1: ... could not acquire the file lock` means
+  lookup, with its wait for the sync of a parallel one, may take. Run the command the message
+  names once, or raise the tool's `timeout_seconds`. `codegraph sync exited 1: ... could not acquire the file lock` means
   another process kept the index busy for more than 20 seconds.
 * **Fix**: run `kb tools` (each tool, its version and why it is unavailable) and
   `kb doctor` (checks `tools` and `code-index`). Installing a tool or creating its index is

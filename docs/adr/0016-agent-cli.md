@@ -84,11 +84,15 @@ Interactive lookups use the host's live CodeGraph index, brought up to date with
 tool's incremental `sync` before the query (`sync = "auto"`, about 0.2 s on a mid-size
 repository and much more on a busy machine) and reported as `index synced, complete` or
 with its pending changes. The sync is left out when the commit, `git status`, the metadata
-of the files it lists, the tool's configuration, its program and the index database are
-those of the last complete sync. That is stricter than the tool's own test for changes,
-which starts from `HEAD` and `git status` too; `codegraph status` alone is not enough,
-because it reports nothing pending after a change of an ignore rule or inside an embedded
-repository. Where the comparison is not possible, every lookup syncs. kb never
+of the files it lists, the Git index (also of the submodules), the tool's configuration, its
+program and the index database are those of the last complete sync. This is an approximation:
+the sync does not ask Git what changed, it compares the size and time of every file with the
+index. The comparison holds as long as everything `git status` hides is covered on its own
+(sparse checkouts and marked files through the Git index, submodules that are filled or
+emptied, `info/exclude`, `codegraph.json`); what stays uncovered is listed in
+`tools/codegraph/freshness.rs`. `codegraph status` alone is not enough, because it reports
+nothing pending after a change of an ignore rule or inside an embedded repository. Where the
+comparison is not possible, every lookup syncs. kb never
 creates a tool index; a missing index makes that tool unavailable and routing falls back.
 The commit-bound path stays for what needs historical correctness: `context --with-code`,
 `impact --deep`, coverage fan-in and the `code-provider` adapter, whose answers name the

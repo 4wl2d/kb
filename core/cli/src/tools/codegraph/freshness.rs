@@ -1,26 +1,34 @@
 //! Whether a lookup may query the index without `codegraph sync` before it.
 //!
-//! A sync lists the checkout, compares every file with the index and starts a dozen Git
-//! processes, also when there is nothing to do. After a sync that left the index complete,
-//! kb records a digest of what the next one would look at, together with the identity of
-//! the database file. While both are unchanged that next sync would find nothing.
+//! A sync lists the checkout with `git ls-files`, submodules included, compares the size and
+//! time of every file with the index and starts a dozen Git processes, also when there is
+//! nothing to do. After a sync that left the index complete, kb records a digest of the work
+//! tree as Git sees it, together with the identity of the database file, and leaves the next
+//! sync out while both are unchanged.
 //!
-//! CodeGraph itself takes the changed files from `HEAD` and `git status` and then hashes
-//! them. The digest covers the same commit and listing and, for every listed file, the
-//! metadata that a write changes, so it is at least as strict. It also covers what
-//! `codegraph status` misses and a sync picks up: `codegraph.json`, `info/exclude` and
-//! (through the listing) the ignore files. Embedded repositories, changed submodules and a
-//! `codegraph.json` that includes ignored files are not visible in that listing: there, and
-//! wherever something cannot be read, no digest exists and every lookup syncs.
+//! The digest does not look at every file as the sync does; it relies on Git to name the
+//! files that differ from the commit. It covers `HEAD`, the listing of `git status` and, for
+//! every listed file, the metadata a write changes. What that listing hides is covered on its
+//! own:
+//! - the Git index: a sparse checkout that adds or removes files and the marks
+//!   assume-unchanged and skip-worktree are written there;
+//! - the submodules, at any depth: `git status` says the same for one that is not checked out
+//!   and one at the recorded commit. Of a checkout, its Git index and `info/exclude` count;
+//! - `info/exclude` and `codegraph.json`, which can take tracked files out of the index.
 //!
-//! What `git status` cannot see stays unseen: a changed target of a symbolic link that
-//! leaves the work tree, a new `core.excludesFile` that matches tracked files, a file
-//! marked assume-unchanged or skip-worktree after the record was written, and a second
-//! write of the same size within one tick of the file system's clock.
+//! No digest exists, and every lookup syncs, where Git does not tell enough: embedded
+//! repositories, changed submodules, marked files, a `codegraph.json` that includes ignored
+//! files, and wherever something cannot be read.
+//!
+//! What stays unseen until the next sync: a changed target of a symbolic link that leaves the
+//! work tree, a new `core.excludesFile` that matches tracked files, a file that a sparse
+//! checkout left out and that is put back by hand with the committed text, and a second write
+//! of the same size within one tick of the file system's clock.
 
 use std::fs;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +38,10 @@ use crate::util::{FieldHasher, PathExt, atomic_write, sha256_hex};
 /// Git output accepted for one listing; a longer one means a sync.
 const LISTING_BYTES: usize = 64 * 1024 * 1024;
 
-/// Digest of everything a sync would look at in the work tree at `root` with the tool
-/// `program`; `None` when that cannot be established.
-pub fn digest(root: &Path, program: &Path) -> Option<String> {
-    let common_dir = common_dir(root)?;
+/// Digest of the work tree at `root`, of its [`submodules`] and of the tool `program`; `None`
+/// when Git does not tell enough about them.
+pub fn digest(root: &Path, program: &Path, submodules: &[String]) -> Option<String> {
+    let (git_dir, common_dir) = git_dirs(root)?;
     let config = root.join("codegraph.json");
     match fs::read(&config) {
         // `include` and `includeIgnored` index files that Git does not list.
@@ -62,7 +70,17 @@ pub fn digest(root: &Path, program: &Path) -> Option<String> {
     hash.field(program.as_os_str().as_encoded_bytes());
     hash.field(identity(&program)?);
     hash.field(identity(&config)?);
+    hash.field(identity(&git_dir.join("index"))?);
     hash.field(identity(&common_dir.join("info/exclude"))?);
+    for submodule in submodules {
+        hash.field(submodule);
+        match submodule_git_dir(&root.join(submodule))? {
+            None => hash.field("not checked out"),
+            Some(git_dir) => hash
+                .field(identity(&git_dir.join("index"))?)
+                .field(identity(&git_dir.join("info/exclude"))?),
+        };
+    }
     for (entry, path) in listing(&status)? {
         hash.field(entry);
         if let Some(path) = path {
@@ -76,21 +94,73 @@ pub fn digest(root: &Path, program: &Path) -> Option<String> {
     Some(hash.finish_hex())
 }
 
-/// The shared Git directory of the work tree that starts at `root`.
-fn common_dir(root: &Path) -> Option<PathBuf> {
+/// The Git directory of the work tree that starts at `root`, and the one it shares with other
+/// work trees of the repository.
+fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = root.canonical().ok()?;
     if let local::Found::WorkTree(tree) = local::discover(&root) {
-        return (tree.top == root).then_some(tree.common_dir);
+        return (tree.top == root).then_some((tree.git_dir, tree.common_dir));
     }
     let args = [
         "rev-parse",
         "--path-format=absolute",
         "--show-toplevel",
+        "--git-dir",
         "--git-common-dir",
     ];
     let out = Git::new(&root).run(&args).ok()?;
-    let (top, common) = out.split_once('\n')?;
-    (Path::new(top).canonical().ok()? == root).then(|| PathBuf::from(common))
+    let mut lines = out.lines().map(Path::new);
+    let (top, git_dir, common_dir) = (lines.next()?, lines.next()?, lines.next()?);
+    (top.canonical().ok()? == root).then(|| (git_dir.into(), common_dir.into()))
+}
+
+/// The Git directory of a submodule: its `.git`, or what that file names. `Some(None)` when
+/// nothing is checked out there.
+fn submodule_git_dir(checkout: &Path) -> Option<Option<PathBuf>> {
+    let dot_git = checkout.join(".git");
+    match dot_git.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Ok(md) if md.is_dir() => return Some(Some(dot_git)),
+        _ => {}
+    }
+    let text = fs::read_to_string(dot_git).ok()?;
+    Some(Some(
+        checkout.join(text.strip_prefix("gitdir: ")?.trim_end()),
+    ))
+}
+
+/// The submodules that the Git index of `root` lists, and theirs, as far as they are checked
+/// out. `None` when Git was told not to report every change to a tracked file:
+/// assume-unchanged files, and skip-worktree files that exist.
+pub fn submodules(root: &Path) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    let mut checkouts = vec![String::new()];
+    while let Some(prefix) = checkouts.pop() {
+        let dir = root.join(&prefix);
+        let files = Git::new(&dir)
+            .run_bytes_limited(&["ls-files", "-v", "-s", "-z"], LISTING_BYTES)
+            .ok()?;
+        for entry in files.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            // `<tag> <mode> <object> <stage>\t<path>`: a lower-case tag is assume-unchanged,
+            // `S` is skip-worktree.
+            let path = &entry[entry.iter().position(|&b| b == b'\t')? + 1..];
+            let marked = match entry[0] {
+                b'S' => dir.join(os_path(path)?).symlink_metadata().is_ok(),
+                tag => !tag.is_ascii_uppercase(),
+            };
+            if marked {
+                return None;
+            }
+            if entry[1..].starts_with(b" 160000 ") {
+                let path = format!("{prefix}{}", std::str::from_utf8(path).ok()?);
+                if submodule_git_dir(&root.join(&path))?.is_some() {
+                    checkouts.push(format!("{path}/"));
+                }
+                found.push(path);
+            }
+        }
+    }
+    Some(found)
 }
 
 /// One record of `git status` and the path it names (none for the commit of `HEAD`).
@@ -197,29 +267,12 @@ pub fn database(file: &Path) -> Option<String> {
     Some(format!("{} {modified} {inode}", md.len()))
 }
 
-/// Does `git status` report every change to a tracked file? Not for the ones the user told
-/// Git to leave alone: assume-unchanged files, and skip-worktree files that exist.
-pub fn git_reports_every_change(root: &Path) -> bool {
-    let Ok(files) = Git::new(root).run_bytes_limited(&["ls-files", "-v", "-z"], LISTING_BYTES)
-    else {
-        return false;
-    };
-    // `<tag> <path>`: a lower-case tag is assume-unchanged, `S` is skip-worktree.
-    files
-        .split(|&b| b == 0)
-        .filter(|entry| entry.len() > 2)
-        .all(|entry| match entry[0] {
-            b'S' => os_path(&entry[2..])
-                .is_some_and(|path| fs::symlink_metadata(root.join(path)).is_err()),
-            tag => tag.is_ascii_uppercase(),
-        })
-}
-
 /// The last complete sync of one code root.
 #[derive(Serialize, Deserialize)]
 struct Record {
     root: String,
     digest: String,
+    submodules: Vec<String>,
     database: String,
     /// The tool as answers name it, e.g. `codegraph 1.6.2`.
     version: Option<String>,
@@ -234,13 +287,6 @@ pub struct Cache {
     root: String,
 }
 
-/// The right to sync, held until dropped.
-pub struct Turn {
-    _lock: Option<fs::File>,
-    /// Another kb process had it first, so the work tree and the index may have changed.
-    pub waited: bool,
-}
-
 impl Cache {
     pub fn new(cache_dir: &Path, root: &Path) -> Cache {
         let name = &sha256_hex(root.as_os_str().as_encoded_bytes())[..16];
@@ -252,19 +298,31 @@ impl Cache {
         }
     }
 
-    /// The tool version of the last complete sync when nothing changed since then.
-    pub fn synced(&self, digest: Option<&str>, database: Option<&str>) -> Option<Option<String>> {
+    /// The tool version of the last complete sync when neither the index database nor the
+    /// `digest` for the submodules of that time changed since then.
+    pub fn synced(
+        &self,
+        database: Option<&str>,
+        digest: impl Fn(&[String]) -> Option<String>,
+    ) -> Option<Option<String>> {
         let record: Record = serde_json::from_slice(&fs::read(&self.record).ok()?).ok()?;
         (record.root == self.root
-            && Some(record.digest.as_str()) == digest
-            && Some(record.database.as_str()) == database)
-            .then_some(record.version)
+            && Some(record.database.as_str()) == database
+            && digest(&record.submodules).as_ref() == Some(&record.digest))
+        .then_some(record.version)
     }
 
-    pub fn record(&self, digest: String, database: String, version: Option<String>) {
+    pub fn record(
+        &self,
+        digest: String,
+        submodules: Vec<String>,
+        database: String,
+        version: Option<String>,
+    ) {
         let record = Record {
             root: self.root.clone(),
             digest,
+            submodules,
             database,
             version,
         };
@@ -273,11 +331,10 @@ impl Cache {
         }
     }
 
-    /// Wait at most `patience` for the advisory lock that lets one kb process at a time sync
+    /// Wait until `deadline` for the advisory lock that lets one kb process at a time sync
     /// this index: CodeGraph's own lock fails at once. Where no lock can be taken, the sync
     /// is tried without it.
-    pub fn turn(&self, patience: Duration) -> Turn {
-        let started = Instant::now();
+    pub fn turn(&self, deadline: Instant) -> Turn {
         let mut waited = false;
         let file = self
             .lock
@@ -296,7 +353,7 @@ impl Cache {
             loop {
                 match file.try_lock() {
                     Ok(()) => return true,
-                    Err(fs::TryLockError::WouldBlock) if started.elapsed() < patience => {
+                    Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                         waited = true;
                         std::thread::sleep(Duration::from_millis(50));
                     }
@@ -304,9 +361,63 @@ impl Cache {
                 }
             }
         });
-        Turn {
-            _lock: lock,
-            waited,
+        Turn { lock, waited }
+    }
+}
+
+/// The right to sync, held until dropped. The lock file tells the next holder how the last
+/// sync ended.
+pub struct Turn {
+    lock: Option<fs::File>,
+    /// Another kb process had it first, so the work tree and the index may have changed.
+    pub waited: bool,
+}
+
+/// A finished sync.
+#[derive(Serialize, Deserialize)]
+struct Ended {
+    began: SystemTime,
+    ended: SystemTime,
+    outcome: Outcome,
+}
+
+/// Why a sync failed, if it did.
+pub type Outcome = std::result::Result<(), String>;
+
+impl Turn {
+    /// The other process kept the lock until the deadline.
+    pub fn gave_up(&self) -> bool {
+        self.waited && self.lock.is_none()
+    }
+
+    /// The outcome of another process's sync that also answers a lookup `asked` at that
+    /// time: a success that began later saw the same files, and after a failure that came
+    /// later another try would only repeat the wait.
+    pub fn outcome_since(&self, asked: SystemTime) -> Option<Outcome> {
+        let mut text = String::new();
+        self.lock.as_ref()?.read_to_string(&mut text).ok()?;
+        let last: Ended = serde_json::from_str(&text).ok()?;
+        let seen = if last.outcome.is_ok() {
+            last.began
+        } else {
+            last.ended
+        };
+        (seen >= asked).then_some(last.outcome)
+    }
+
+    /// Leave the outcome of a sync that began at `began` for those who wait.
+    pub fn ended(&self, began: SystemTime, outcome: &Outcome) {
+        let last = Ended {
+            began,
+            ended: SystemTime::now(),
+            outcome: outcome.clone(),
+        };
+        if let (Some(mut file), Ok(text)) = (self.lock.as_ref(), serde_json::to_vec(&last)) {
+            // Text that is not complete is not read as an outcome.
+            let _ = file
+                .set_len(0)
+                .and_then(|()| file.rewind())
+                .and_then(|()| file.write_all(&text));
         }
     }
 }
@@ -357,30 +468,79 @@ mod tests {
         assert_eq!(paths("? file\0"), None, "a listing without a commit");
     }
 
+    /// Runs on every platform, unlike the tests with a stand-in for CodeGraph.
+    #[test]
+    fn the_digest_follows_the_files_and_the_git_index() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("HOME", root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let program = std::env::current_exe().unwrap();
+        let digest = || digest(root, &program, &submodules(root)?);
+        assert_eq!(digest(), None, "no repository");
+        git(&["init", "-q"]);
+        fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let committed = digest().unwrap();
+        assert_eq!(digest(), Some(committed.clone()));
+        fs::write(root.join("a.rs"), "fn b() {}\n").unwrap();
+        let edited = digest().unwrap();
+        assert_ne!(edited, committed);
+        git(&["update-index", "--assume-unchanged", "a.rs"]);
+        assert_eq!(digest(), None, "a marked file");
+        assert_ne!(super::digest(root, &program, &[]), Some(committed));
+        git(&["update-index", "--no-assume-unchanged", "a.rs"]);
+        assert!(digest().is_some());
+        fs::write(root.join("codegraph.json"), r#"{"include": ["x"]}"#).unwrap();
+        assert_eq!(digest(), None);
+    }
+
     #[test]
     fn a_record_serves_only_the_state_it_was_written_for() {
         let t = tempfile::tempdir().unwrap();
         let cache = Cache::new(t.path(), Path::new("/code"));
-        assert_eq!(cache.synced(Some("d"), Some("b")), None);
-        cache.record("d".into(), "b".into(), Some("codegraph 1.0".into()));
-        assert_eq!(
-            cache.synced(Some("d"), Some("b")),
-            Some(Some("codegraph 1.0".into()))
-        );
+        let synced = |cache: &Cache, digest: Option<&str>, database: Option<&str>| {
+            cache.synced(database, |submodules| {
+                assert_eq!(submodules, ["lib"]);
+                digest.map(String::from)
+            })
+        };
+        assert_eq!(synced(&cache, Some("d"), Some("b")), None);
+        let version = Some("codegraph 1.0".to_string());
+        cache.record("d".into(), vec!["lib".into()], "b".into(), version.clone());
+        assert_eq!(synced(&cache, Some("d"), Some("b")), Some(version));
         for (digest, database) in [
             (Some("x"), Some("b")),
             (Some("d"), Some("x")),
             (None, Some("b")),
             (Some("d"), None),
         ] {
-            assert_eq!(cache.synced(digest, database), None);
+            assert_eq!(synced(&cache, digest, database), None);
         }
         // Another root has another record, and never reads this one.
         let other = Cache::new(t.path(), Path::new("/other"));
         fs::copy(&cache.record, &other.record).unwrap();
-        assert_eq!(other.synced(Some("d"), Some("b")), None);
+        assert_eq!(synced(&other, Some("d"), Some("b")), None);
         fs::write(&cache.record, "{").unwrap();
-        assert_eq!(cache.synced(Some("d"), Some("b")), None);
+        assert_eq!(synced(&cache, Some("d"), Some("b")), None);
+    }
+
+    fn within(milliseconds: u64) -> Instant {
+        Instant::now() + Duration::from_millis(milliseconds)
     }
 
     #[test]
@@ -388,18 +548,44 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("file"), "x").unwrap();
         let blocked = Cache::new(&t.path().join("file"), Path::new("/code"));
-        blocked.record("d".into(), "b".into(), None);
-        assert!(!blocked.turn(Duration::from_secs(5)).waited);
+        blocked.record("d".into(), Vec::new(), "b".into(), None);
+        let turn = blocked.turn(within(5000));
+        assert!(!turn.waited && !turn.gave_up());
+        turn.ended(SystemTime::now(), &Ok(()));
+        assert_eq!(turn.outcome_since(SystemTime::UNIX_EPOCH), None);
 
         let cache = Cache::new(t.path(), Path::new("/code"));
-        let first = cache.turn(Duration::ZERO);
-        assert!(first._lock.is_some());
-        let second = cache.turn(Duration::from_millis(120));
-        assert!(second.waited && second._lock.is_none());
+        let first = cache.turn(within(0));
+        assert!(first.lock.is_some());
+        let second = cache.turn(within(120));
+        assert!(second.waited && second.gave_up());
         drop(first);
         // A process another test starts at this moment holds a copy of the file until it
         // runs its program, so the lock may be free only a little later.
-        assert!(cache.turn(Duration::from_secs(60))._lock.is_some());
+        assert!(!cache.turn(within(60_000)).gave_up());
+    }
+
+    #[test]
+    fn those_who_waited_take_the_outcome_that_answers_them() {
+        let t = tempfile::tempdir().unwrap();
+        let cache = Cache::new(t.path(), Path::new("/code"));
+        let last = || cache.turn(within(60_000));
+        assert_eq!(last().outcome_since(SystemTime::UNIX_EPOCH), None);
+        let second = Duration::from_secs(1);
+        let now = SystemTime::now();
+        let (before, later) = (now - second, now + 3600 * second);
+        last().ended(now, &Ok(()));
+        assert_eq!(last().outcome_since(before), Some(Ok(())));
+        // Files changed after the sync began may be missing from it.
+        assert_eq!(last().outcome_since(now + second / 1000), None);
+        let failure = Err("a synthetic reason, longer than the text it replaces".to_string());
+        last().ended(before, &failure);
+        assert_eq!(last().outcome_since(now), Some(failure));
+        assert_eq!(last().outcome_since(later), None, "an old failure");
+        last().ended(now, &Ok(()));
+        assert_eq!(last().outcome_since(before), Some(Ok(())));
+        fs::write(&cache.lock, "{").unwrap();
+        assert_eq!(last().outcome_since(before), None);
     }
 
     #[test]

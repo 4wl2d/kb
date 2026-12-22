@@ -474,17 +474,23 @@ The codegraph adapter queries the host's own `.codegraph/` index (or the directo
 CodeGraph uses instead: `CODEGRAPH_DIR`, `.codegraph-wsl` under WSL). With `sync = "auto"` it
 runs `codegraph sync <root>` before a query, so answers describe the current work tree, and
 leaves the sync out only when nothing it would look at changed since the last complete one.
-kb decides that from the commit, `git status` with the metadata of every file it lists,
-`codegraph.json`, `.git/info/exclude`, the program and the index database; the record of
-the last sync is in the KB's cache. Where that says too little (no Git work tree, an
-embedded repository, a changed submodule, files marked assume-unchanged or skip-worktree, a
-`codegraph.json` with `include`), every lookup syncs. Git itself does not see a changed
-target of a link that leaves the work tree: run `codegraph sync <root>` after such a change.
+kb decides that from the commit, `git status` with the metadata of every file it lists, the
+Git index (a sparse checkout and marked files are recorded there), the submodules that are
+checked out, `codegraph.json`, `.git/info/exclude`, the program and the index database; the
+record of the last sync is in the KB's cache. A Git command that rewrites the Git index
+without another change costs one sync. Where all that says too little (no Git work tree, an
+embedded repository, a changed submodule, a file marked assume-unchanged, one marked
+skip-worktree that exists all the same, a `codegraph.json` with `include`), every lookup
+syncs. The sync itself compares every file with the index, so it also finds what Git does
+not see, such as a changed target of a link that leaves the work tree: run
+`codegraph sync <root>` after such a change.
 
-Parallel lookups in one checkout share a sync. While another process holds the index, kb
-asks again for up to 20 seconds. A sync has 300 seconds unless the tool sets
-`timeout_seconds`. When it fails and the index still reports nothing left to index, the
-answer comes from the index as it is, with a note; otherwise the next tool answers.
+Parallel lookups in one checkout share a sync and its outcome, also when it failed: a lookup
+starts another one only when files may have changed since the shared one began. While another
+process holds the index, kb asks again for up to 20 seconds. A sync has 300 seconds unless
+the tool sets `timeout_seconds`, and the wait for the sync of another lookup counts too.
+When it fails and the index still reports nothing left to index, the answer comes from the
+index as it is, with a note; otherwise the next tool answers.
 
 kb never creates a tool index: create it once per checkout with
 `codegraph init --yes <host root>` (keep `.codegraph/` out of Git, for example in
