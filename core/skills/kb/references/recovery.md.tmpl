@@ -34,6 +34,7 @@ their concrete effect. A recovery suggestion does not grant it.
 | `IMPACT_UNACKNOWLEDGED` | 44 | affected knowledge or unknown coverage is not acknowledged | Update the `kb-impact` block of the merge request (`none` with a reason, `linked`, or `included`) and, when knowledge changes, propose it. |
 | `CONFLICT` | 45 | generated files, managed blocks or draft identities conflict | Preserve local edits and inspect duplicates. `--force` requires existing or new explicit authority to discard those exact edits. |
 | `CHECKS_FAILED` | 46 | a configured check, changed-knowledge validation or a declared probe failed (`kb check`; result printed) | Read the output lines of the failed check, fix the cause and re-run `{{kb}} check`; never edit `tools.toml` to silence a check. |
+| `COMMAND_FAILED` | 47 | the command behind `{{kb}} run` ran and failed (exit code, signal or deadline; result printed) | Read the output lines, then the log the answer names, before running it again; fix the cause. |
 | `RUNTIME_INCOMPATIBLE` | 50 | the running binary does not match the local engine | Run plain `{{kb}}` (not a runtime binary directly); `{{kb}} engine info` shows which runtime serves the checkout. If it persists, report it. |
 | `UPDATE_CONFLICT` | 51 | an upstream update could not be prepared cleanly | Maintainers resolve it in the update worktree; nothing in the main checkout changed. |
 | `MIGRATION_FAILED` | 52 | a schema migration failed | Report the message; the previous files are intact. |
