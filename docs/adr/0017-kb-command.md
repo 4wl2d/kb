@@ -16,8 +16,8 @@ the same way in every repository, on Windows, Linux and macOS.
 * `kb` is one native binary, installed once per user. It is both the engine and the engine
   selector. On every invocation it finds the KB checkout (`--root`, `KB_ROOT`, else the
   nearest directory from the current directory, then from `--host`, upwards that has
-  `core/release.toml` or mounts a checkout at `.kb`, but not beyond the top of a linked work
-  tree that lies inside another checkout), computes the checkout's engine
+  `core/release.toml` or mounts a checkout at `.kb`; inside a linked work tree that lies in
+  another checkout, never the KB of that checkout), computes the checkout's engine
   fingerprint (the definition of ADR 0006, with CRLF hashed as LF and `core/cli/build.rs` as
   an input when it exists) and:
   * runs the command in-process when it was built from exactly those engine sources (every
@@ -34,7 +34,9 @@ the same way in every repository, on Windows, Linux and macOS.
   knowledge only: they run in-process in the installed `kb`. Their manifest pins the
   contract versions (document schema, protocol, index schema, skill protocol), which the
   engine checks (`RUNTIME_INCOMPATIBLE`); `engine_version` may differ, because there is no
-  engine in the checkout that could differ from the one that runs.
+  engine in the checkout that could differ from the one that runs. `kb update` keeps the
+  engine out of such a downstream: new upstream files in engine directories it removed are
+  left out and listed, and absent engine files are no divergence.
 * `kb engine bootstrap|install|package|info|fingerprint` replace the `--kbw-*` flags.
   `bootstrap` builds from source with the pinned toolchain (`cargo build --release --locked
   -p kb`; through `rustup run` where another `rustc` comes first on PATH, never installing a
@@ -69,7 +71,8 @@ the same way in every repository, on Windows, Linux and macOS.
   reads it needs an installed `kb` of matching contract versions.
 * Taking the KB of an enclosing checkout for a linked work tree would answer from another
   revision than the work tree pins, without a word. The error costs one submodule
-  checkout or `--root`; submodules and clones inside a host still use the host's KB.
+  checkout or `--root`; submodules and clones inside a host still use the host's KB, and a
+  KB above both checkouts, which belongs to neither, still serves both.
 * One spelling everywhere: generated skills call `kb` (`kb --root <kb_path>` when the KB is
   not mounted at `.kb`); CI templates install `kb` with `core/templates/ci/install-kb.sh`
   (the checkout's release, else a source build).

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{ErrorCode, KbError, Result};
-use crate::launcher::fingerprint::has_sources;
+use crate::launcher::fingerprint::{has_sources, is_partial};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MANIFEST_VERSION: u32 = 1;
@@ -123,9 +123,15 @@ impl ReleaseManifest {
     }
 }
 
+/// How to repair a KB checkout that holds only part of the engine sources: no runtime can be
+/// built for it.
+pub const PARTIAL_SOURCES_HINT: &str = "this KB checkout holds only part of the engine sources: restore them from the upstream revision, or remove them all (core/cli, core/providers, Cargo.toml, Cargo.lock, rust-toolchain.toml) and let the installed kb serve it";
+
 /// How to get the KB checkout at `root` served by a fitting engine (`RUNTIME_INCOMPATIBLE`).
 pub fn runtime_hint(root: &Path) -> &'static str {
-    if has_sources(root) {
+    if is_partial(root) {
+        PARTIAL_SOURCES_HINT
+    } else if has_sources(root) {
         "run the checkout through plain `kb`, which selects the engine built from the checkout's own engine sources (`kb engine info` shows which runtime serves it); normal commands never build implicitly: a missing runtime is reported as RUNTIME_NOT_BOOTSTRAPPED and is created explicitly with `kb engine install` or `kb engine bootstrap`"
     } else {
         "this KB checkout has no engine sources, so the installed kb serves it: update kb (`kb self update`) when it is the older one, else update core/release.toml, core/templates and core/skills together to the release of this kb"

@@ -277,6 +277,7 @@ fn cli_envelope_schema_describes_real_output() {
     // A failing command: schema drift in a scratch KB root (exit 42, DRIFT_DETECTED).
     let root = sb.path().join("kb");
     common::copy_manifest(&root);
+    fs::create_dir_all(root.join("core/schemas")).unwrap();
     let out = sb.kb(
         &sb.path(),
         &[

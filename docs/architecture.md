@@ -582,14 +582,15 @@ invocation first selects the engine that reads the checkout:
 * **Checkout.** `--root <dir>`, else `KB_ROOT`, else the nearest directory from the current
   directory upwards (then from `--host` upwards) that has `core/release.toml` or mounts a
   checkout at `.kb` (`.kb/core/release.toml`). A linked Git work tree (`git worktree add`)
-  that lies inside another checkout ends the search at its top: it is a checkout of its own
-  that may need another KB revision, so the KB of the enclosing checkout is not used for it
-  silently. The error (`CONFIG_INVALID`) names that KB; `--root`, `KB_ROOT` and `--host`
-  still select it. Submodules and clones inside a host keep finding the host's KB. kb reads
-  this from the repository's files and searches on as before where that is not conclusive
-  (an unusual repository configuration; always on Windows). `kb engine ...`, `kb self ...`,
-  top-level `--help`/`--version` and invocations outside any checkout run in the started
-  binary.
+  that lies inside another checkout is a checkout of its own that may need another KB
+  revision, so the KB of the enclosing checkout (at its top or below) is not used silently
+  for it, nor for a submodule or clone in it. The error (`CONFIG_INVALID`) names that KB;
+  `--root`, `KB_ROOT` and `--host` still select it. A KB above the enclosing checkout is
+  shared by both and is used. Submodules and clones inside a host keep finding the host's
+  KB. kb reads this from the repository's files and searches on as before where that is not
+  conclusive (an unusual repository configuration; always on Windows). `kb engine ...`,
+  `kb self ...`, top-level `--help`/`--version` and invocations outside any checkout run in
+  the started binary.
 * **Fingerprint.** SHA-256 over the byte-sorted lines `<sha256>  <path>\n` of the engine
   build inputs: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `core/release.toml`,
   `core/cli/Cargo.toml`, `core/cli/build.rs` (when present) and the regular files under
@@ -613,7 +614,9 @@ invocation first selects the engine that reads the checkout:
   error, which ends a runtime that is only a script calling `kb`.
 * **Checkouts without engine sources** hold the project layer (`project/`, `.gitignore`),
   `core/release.toml`, `core/templates` and `core/skills`, but no `core/cli`, `Cargo.toml`,
-  `Cargo.lock` or `rust-toolchain.toml`. They have no fingerprint and no runtime: the
+  `Cargo.lock` or `rust-toolchain.toml`. What decides is that `core/cli/Cargo.toml`,
+  `core/cli/src/lib.rs` and `core/cli/src/main.rs` are all missing: a directory left behind
+  with ignored files is no engine. They have no fingerprint and no runtime: the
   installed `kb` serves them in-process, and they pin it only by the versions in
   `core/release.toml`. The contract versions (`document_schema`, `protocol`, `index_schema`,
   `skill_protocol`) must equal the running engine's, or every command fails with
@@ -624,8 +627,12 @@ invocation first selects the engine that reads the checkout:
   (`CONFIG_INVALID`); `kb doctor` skips the engine divergence, and the skill bundle when
   `core/skills` is missing too. Without `core/templates` or `core/skills`, `propose begin`
   and `integrate --generate` fail with `NOT_FOUND`. The generated bundle names the
-  `engine_version` of the manifest, whichever `kb` renders it. A checkout with only part of
-  the engine sources also runs in-process, but under the exact rule.
+  `engine_version` of the manifest, whichever `kb` renders it. `kb update divergence`
+  compares only the engine files that are there and counts the others (`absent`),
+  `kb schema --check` has nothing to check without `core/schemas`, and `kb update prepare`
+  leaves out what the upstream adds to engine directories that the downstream removed
+  (`left_out`). A checkout with only part of the engine sources also runs in-process, but
+  under the exact rule; its errors say to restore the sources or to remove them all.
 * **Store.** `KB_RUNTIME_DIR`, else `%LOCALAPPDATA%\kb\runtime` (Windows),
   `$XDG_DATA_HOME/kb/runtime` when set, `~/Library/Application Support/kb/runtime` (macOS)
   or `~/.local/share/kb/runtime`. Runtimes are content-addressed (`<fp>/{kb,BUILD-INFO}`),

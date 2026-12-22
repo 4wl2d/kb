@@ -500,6 +500,18 @@ mod unix {
         };
         let enclosing = Value::from(mounted.to_str().unwrap());
         assert_eq!(root_of(&host.join("app"), &[]), enclosing);
+        // Other repositories inside the host find its KB: submodules and clones.
+        let library = sb.path().join("library");
+        sb.init_repo(&library);
+        fs::create_dir_all(library.join("src")).unwrap();
+        fs::write(library.join("src/l.txt"), "l\n").unwrap();
+        sb.commit_all(&library, "library");
+        let url = library.to_str().unwrap();
+        sb.git(&host, &["submodule", "--quiet", "add", url, "lib"]);
+        sb.commit_all(&host, "library");
+        assert_eq!(root_of(&host.join("lib/src"), &[]), enclosing);
+        sb.git(&host, &["clone", "-q", url, "trees/clone"]);
+        assert_eq!(root_of(&host.join("trees/clone/src"), &[]), enclosing);
 
         let tree = host.join("trees/topic");
         let add = [
@@ -524,6 +536,19 @@ mod unix {
         let hint = v["error"]["hint"].as_str().unwrap();
         assert!(hint.contains("submodule update --init"), "{hint}");
         assert_eq!(root_of(&inside, &[]), Value::Null);
+        // The same work tree answers the same from a submodule or a clone in it.
+        let init = ["submodule", "--quiet", "update", "--init", "lib"];
+        sb.git(&tree, &init);
+        sb.git(&tree, &["clone", "-q", url, "trees/clone"]);
+        for repository in ["lib/src", "trees/clone/src"] {
+            let o = kb_at(&sb, &tree.join(repository), &["--json", "tools"], &[]);
+            assert_exit(&o, 11);
+            let message = envelope(&o)["error"]["message"].clone();
+            assert!(
+                message.as_str().unwrap().contains(tree.to_str().unwrap()),
+                "{message}"
+            );
+        }
         // Named explicitly, the enclosing KB serves it; a KB of its own wins.
         let root = mounted.to_str().unwrap();
         assert_eq!(root_of(&inside, &["--root", root]), enclosing);
@@ -536,18 +561,44 @@ mod unix {
             root_of(&inside, &[]),
             Value::from(tree.join(".kb").to_str().unwrap())
         );
+        assert_eq!(
+            root_of(&tree.join("lib/src"), &[]),
+            Value::from(tree.join(".kb").to_str().unwrap())
+        );
+    }
 
-        // Other repositories inside the host still find its KB: submodules and clones.
-        let library = sb.path().join("library");
-        sb.init_repo(&library);
-        fs::create_dir_all(library.join("src")).unwrap();
-        fs::write(library.join("src/l.txt"), "l\n").unwrap();
-        sb.commit_all(&library, "library");
-        let url = library.to_str().unwrap();
-        sb.git(&host, &["submodule", "--quiet", "add", url, "lib"]);
-        assert_eq!(root_of(&host.join("lib/src"), &[]), enclosing);
-        sb.git(&host, &["clone", "-q", url, "trees/clone"]);
-        assert_eq!(root_of(&host.join("trees/clone/src"), &[]), enclosing);
+    #[test]
+    fn a_kb_above_every_checkout_serves_nested_work_trees_too() {
+        let sb = Sandbox::new();
+        let shared = sb.path().join("parent/.kb");
+        common::write_min_project(&shared);
+        let repo = sb.path().join("parent/repo");
+        sb.init_repo(&repo);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        sb.commit_all(&repo, "app");
+        // A work tree next to the checkout, one inside it and one inside that.
+        for (from, tree) in [
+            ("repo", "sibling"),
+            ("repo", "repo/wt"),
+            ("repo/wt", "repo/wt/deep"),
+        ] {
+            let path = sb.path().join("parent").join(tree);
+            let add = ["worktree", "add", "-q", "--detach", path.to_str().unwrap()];
+            sb.git(&sb.path().join("parent").join(from), &add);
+            let o = kb_at(&sb, &path, &["--json", "engine", "info"], &[]);
+            assert_exit(&o, 0);
+            assert_eq!(
+                envelope(&o)["result"]["checkout"]["root"],
+                shared.to_str().unwrap(),
+                "{tree}"
+            );
+        }
+        // A KB of the checkout itself is not shared: also not two work trees further in.
+        common::write_min_project(&repo.join(".kb"));
+        for tree in ["repo/wt", "repo/wt/deep"] {
+            let path = sb.path().join("parent").join(tree);
+            assert_exit(&kb_at(&sb, &path, &["tools"], &[]), 11);
+        }
     }
 
     /// Toolchain stand-ins: rustc reports `release`; cargo writes a fake engine reporting

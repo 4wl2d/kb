@@ -132,6 +132,7 @@ fn every_command_works_without_engine_sources() {
     w.run(&["doc", "app/auth/Login.kt"], 0);
     w.run(&["tools"], 0);
     w.run(&["check", "app/auth/Login.kt"], 0);
+    w.run(&["schema", "--check"], 0);
     let base = w.sb.git(&w.host, &["rev-parse", "HEAD"]);
     write(&w.host.join("app/auth/New.kt"), "class New\n");
     let head = w.sb.commit_all(&w.host, "a change");
@@ -202,6 +203,27 @@ fn engine_commands_explain_a_checkout_without_engine_sources() {
     assert!(hint(&v).contains("kb self update"), "{v:#}");
     let v = w.run(&["engine", "info"], 0);
     assert_eq!(v["result"]["checkout"]["runtime"]["status"], "incompatible");
+}
+
+/// What is left of the engine decides, not an empty directory; some of its sources without
+/// the rest cannot be built, and the hint says how to get out of that.
+#[test]
+fn leftovers_are_no_engine_sources_and_partial_ones_are_explained() {
+    let w = World::new();
+    write(&w.kb.join("core/cli/src/.DS_Store"), "ignored\n");
+    w.run(&["tools"], 0);
+    let v = w.run(&["engine", "info"], 0);
+    assert_eq!(v["result"]["checkout"]["pinned_by"], "manifest", "{v:#}");
+
+    write(&w.kb.join("core/cli/src/lib.rs"), "// engine\n");
+    let v = w.run(&["tools"], 50);
+    assert_eq!(v["error"]["code"], "RUNTIME_INCOMPATIBLE");
+    assert!(hint(&v).contains("remove them all"), "{v:#}");
+    for command in ["info", "bootstrap"] {
+        let v = w.run(&["engine", command], 11);
+        assert_eq!(v["error"]["code"], "CONFIG_INVALID");
+        assert!(hint(&v).contains("remove them all"), "{v:#}");
+    }
 }
 
 #[test]

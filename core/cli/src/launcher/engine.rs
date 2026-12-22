@@ -17,7 +17,8 @@ use crate::cli::args::{
 use crate::error::{ErrorCode, KbError, Result};
 use crate::output::CommandOutput;
 use crate::versions::{
-    BUILD_FINGERPRINT, ENGINE_VERSION, MANIFEST_PATH, ReleaseManifest, check_runtime, runtime_hint,
+    BUILD_FINGERPRINT, ENGINE_VERSION, MANIFEST_PATH, PARTIAL_SOURCES_HINT, ReleaseManifest,
+    check_runtime, runtime_hint,
 };
 
 /// A KB checkout as far as engine selection needs it.
@@ -126,13 +127,18 @@ fn cwd() -> Result<PathBuf> {
 fn fingerprint_of(root: &Path) -> Result<String> {
     engine_sources(root)?;
     stamp::fingerprint(root).map_err(|e| {
-        KbError::new(
+        let err = KbError::new(
             ErrorCode::ConfigInvalid,
             format!(
                 "cannot hash the engine build inputs under {}: {e} (missing Cargo.toml, Cargo.lock, rust-toolchain.toml, core/release.toml or core/cli?)",
                 root.display()
             ),
-        )
+        );
+        if fingerprint::is_partial(root) {
+            err.with_hint(PARTIAL_SOURCES_HINT)
+        } else {
+            err
+        }
     })
 }
 

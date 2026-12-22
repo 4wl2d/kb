@@ -291,7 +291,8 @@ nothing is written:
 
 * **Symptom**: `update divergence` exits 43: `N engine-owned path(s) diverge from upstream <rev>`, `details.diverged[]` = `{path, status}`; `doctor` shows `engine` as a warning.
 * **Cause**: a path listed in `core/release.toml` `engine_paths` differs (committed or not)
-  from the upstream base recorded in `project/upstream.toml` `revision`.
+  from the upstream base recorded in `project/upstream.toml` `revision`. In a checkout
+  without engine sources a missing file is no difference (`absent` counts them).
 * **Fix**: revert the change and make it upstream, then take it with `kb update prepare`; or,
   for an intentional downstream patch, declare it in `project/upstream.toml`:
 
@@ -442,12 +443,15 @@ and exits with verify's code.
 * **Cause**: a runtime binary was started directly for a checkout whose engine it is not (engine
   selection never does that), or a kbw-era runtime built from other sources. In a KB checkout
   without engine sources: the installed `kb` has other contract versions than its
-  `core/release.toml`.
+  `core/release.toml`. In a checkout with only part of them: the installed `kb` is another
+  engine version, and no runtime can be built for the checkout.
 * **Fix**: run plain `kb`, which selects the engine built from the checkout's own engine
   sources; `kb engine info` shows which runtime serves it. If that runtime is missing, `kb`
   says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)). For a checkout without
   engine sources update kb (`kb self update`) when it is the older one, else update
-  `core/release.toml`, `core/templates` and `core/skills` together through review.
+  `core/release.toml`, `core/templates` and `core/skills` together through review. Restore
+  partial engine sources from the upstream revision, or remove them all (`core/cli`,
+  `core/providers`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`).
 
 ## UPDATE_CONFLICT and UPDATE_FAILED
 
@@ -460,6 +464,10 @@ and exits with verify's code.
   The worktree is kept for inspection and the main checkout is not modified.
 * A conflict in `project/README.md` alone, the placeholder `kb init` replaced, does not stop
   either command: your version is kept and listed as `resolved`.
+* A downstream without engine sources gets a conflict for every engine file it removed and
+  the upstream changed: remove them again
+  ([downstream.md](downstream.md#2-create-the-downstream)). New files in engine
+  directories it removed are left out and listed as `left_out`.
 * **Fix**: resolve in the worktree (kb never resolves semantic conflicts), commit, run
   `kb migrate --apply`, `kb integrate --generate --apply` and `kb validate` there,
   and set `revision`/`ref` in `project/upstream.toml`; or discard the attempt:
@@ -505,9 +513,9 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
 * **Symptom** (exit 11, `CONFIG_INVALID`): `the linked work tree <dir> has no KB checkout of its own; the one of the enclosing checkout, <kb>, is not used for it`.
 * **Cause**: `git worktree add` created the work tree inside another checkout and its `.kb` is
-  empty (submodules are not checked out in a new work tree) or missing. Older versions of
-  `kb` silently read the enclosing checkout's KB, which may be another revision than this
-  work tree pins.
+  empty (submodules are not checked out in a new work tree) or missing. The same holds in a
+  submodule or clone inside that work tree. Older versions of `kb` silently read the
+  enclosing checkout's KB, which may be another revision than this work tree pins.
 * **Fix**: `git -C <dir> submodule update --init -- .kb`, or choose the KB explicitly with
   `--root <kb>` or `KB_ROOT`; the pin is then still read from this work tree's `HEAD`.
 

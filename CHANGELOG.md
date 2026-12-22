@@ -77,11 +77,15 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   `core/templates` and `core/skills`) are a documented mode
   ([docs/downstream.md](docs/downstream.md)): the installed `kb` serves them in-process, and
   only the contract versions have to match. Checkouts with engine sources keep the exact
-  rule. A generated skill bundle names the `engine_version` of the checkout's manifest.
+  rule, and one with only part of them is told to restore or remove them. The shipped CI
+  templates work for these checkouts, and `kb update prepare` leaves out what the upstream
+  adds to engine directories the downstream removed (`left_out`). A generated skill bundle
+  names the `engine_version` of the checkout's manifest.
 - A `kb` started by a script or hook of another engine selects its engine normally instead
   of failing with `RUNTIME_INCOMPATIBLE`; a runtime that only calls `kb` again is stopped.
 - A linked Git work tree inside another checkout no longer uses the KB of that checkout
-  silently: without a KB of its own it is a `CONFIG_INVALID` that names both.
+  silently: without a KB of its own it is a `CONFIG_INVALID` that names both. A KB above
+  all checkouts still serves them all.
 - `kb engine bootstrap` and `kb engine package` build through `rustup run <release>` when the
   `rustc` on PATH is not the pinned release and rustup has it. kb installs no toolchain.
 - Reading an unchanged snapshot starts three Git processes in the mirror instead of seven,
