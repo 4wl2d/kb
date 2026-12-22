@@ -382,14 +382,12 @@ fn show_evidence(
     for (part, share) in evidence.into_iter().zip(shares(&totals, room)) {
         answer.items.extend(part.items(share));
     }
-    let excess = answer
-        .items
-        .len()
-        .saturating_sub(agent::room(answer, requested));
-    if excess == 0 {
+    let shown = answer.items.len();
+    if shown <= agent::room(answer, requested) {
         return requested;
     }
-    Some((agent::lines(requested) + excess).min(MAX_LINES) as u64)
+    let other_lines = MAX_LINES - answer.room(MAX_LINES);
+    Some((other_lines + shown).min(MAX_LINES) as u64)
 }
 
 /// Divide `room` lines evenly among parts that need `totals` lines; what a short part leaves

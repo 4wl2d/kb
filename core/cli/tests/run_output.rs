@@ -831,6 +831,10 @@ fn check_shows_every_status_before_the_output_of_the_failures() {
     // The log is at hand: neither another run nor the probes are the next step.
     assert_eq!(v["result"]["next"].as_array().unwrap().len(), 0);
 
+    // However few lines are asked for, a line that is left out leaves its mark.
+    let few = json(&w.kb(&["--json", "check", "app/Main.kt", "--lines", "5"]));
+    assert_eq!(few["result"]["items"], v["result"]["items"]);
+
     // One failure has all the lines to itself, and more on request.
     for name in &names[1..] {
         w.prints(name, "", "", 0);

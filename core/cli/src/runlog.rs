@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory of the logs below the cache directory.
@@ -108,7 +109,8 @@ impl RunLog {
     fn open(&mut self) -> std::io::Result<&File> {
         if self.file.is_none() {
             create_private_dir(&self.dir)?;
-            remove_old(&self.dir);
+            static FIRST: OnceLock<u128> = OnceLock::new();
+            remove_old(&self.dir, *FIRST.get_or_init(milliseconds));
             let (file, path) = create(&self.dir, &self.name)?;
             self.file = Some(file);
             self.path = Some(path);
@@ -144,9 +146,7 @@ fn create(dir: &Path, name: &str) -> std::io::Result<(File, PathBuf)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    let started = milliseconds();
     let mut attempt = 0;
     loop {
         let path = dir.join(format!(
@@ -165,8 +165,9 @@ fn create(dir: &Path, name: &str) -> std::io::Result<(File, PathBuf)> {
 
 /// Make room for a new log: remove those written to longest ago, but none of a kb process
 /// that still runs. A command can be silent for long, and the answer that names the log is
-/// printed last.
-fn remove_old(dir: &Path) {
+/// printed last. `first` is the time of this process's first log: an older one with its id
+/// is of a former process, as in a container that gives every kb the same id.
+fn remove_old(dir: &Path, first: u128) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -177,16 +178,27 @@ fn remove_old(dir: &Path) {
         .collect();
     logs.sort();
     for (_, path) in logs.iter().take((logs.len() + 1).saturating_sub(KEEP)) {
-        if !writer(path).is_some_and(crate::process::is_running) {
+        let in_use = |(time, id)| {
+            (id != std::process::id() || time >= first) && crate::process::is_running(id)
+        };
+        if !writer(path).is_some_and(in_use) {
             let _ = fs::remove_file(path);
         }
     }
 }
 
-/// The id of the kb process that wrote the log, from the name [`create`] gave it.
-fn writer(path: &Path) -> Option<u32> {
-    let name = path.file_name()?.to_str()?;
-    name.split('-').nth(1)?.parse().ok()
+/// When the log was started and the id of the kb process that wrote it, from the name
+/// [`create`] gave it.
+fn writer(path: &Path) -> Option<(u128, u32)> {
+    let mut name = path.file_name()?.to_str()?.split('-');
+    Some((name.next()?.parse().ok()?, name.next()?.parse().ok()?))
+}
+
+/// The time as log names have it.
+fn milliseconds() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 #[cfg(test)]
@@ -230,8 +242,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let dir = cache.path().join(DIR);
         create_private_dir(&dir).unwrap();
-        // No process has this id.
-        let ended = |i: usize| dir.join(format!("{i:013}-{}-0-build.log", u32::MAX));
+        // No process has the first id; the second is that of this process, but the time in
+        // the name is long before its start.
+        let ids = [u32::MAX, std::process::id()];
+        let ended = |i: usize| dir.join(format!("{i:013}-{}-0-build.log", ids[i % 2]));
         for i in 0..KEEP + 5 {
             fs::write(ended(i), "").unwrap();
         }

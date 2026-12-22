@@ -2291,6 +2291,31 @@ fn callers_and_sym_of_a_member_of_an_undeclared_type_do_not_send_the_agent_on() 
         "`RemoteCommand.Vanish` does not occur in this checkout"
     );
 
+    // Of a file with very many uses of the member only the first are read for its own
+    // name: the use asked for, below them, is found all the same, and nothing else counts.
+    let mut uses = "fun f() = LocalCommand.Halt\n".repeat(300);
+    write(&w.host.join("app/src/auth/Many.kt"), &uses);
+    let absent = json(&w.kb(&["--json", "callers", "RemoteCommand.Halt"]));
+    assert_eq!(
+        absent["error"]["message"],
+        "no line writes `RemoteCommand.Halt`"
+    );
+    assert_eq!(absent["result"]["total"], 0);
+    assert_eq!(absent["result"]["total_is_minimum"], Value::Null);
+    let affected = json(&w.kb(&["--json", "impact", "Halt", "--tool", "git-grep"]));
+    let many = items(&affected)
+        .iter()
+        .find(|i| i["path"] == "app/src/auth/Many.kt");
+    assert_eq!(many.unwrap()["detail"], "200+ reference(s) to `Halt`");
+    uses += "fun g() = RemoteCommand.Halt\n";
+    write(&w.host.join("app/src/auth/Many.kt"), &uses);
+    let o = w.kb(&["--json", "callers", "RemoteCommand.Halt"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    let found = json(&o);
+    assert_eq!(items(&found).len(), 1, "{found:#}");
+    assert_eq!(items(&found)[0]["line"], 301);
+    assert_eq!(found["result"]["total_is_minimum"], Value::Null);
+
     // A type that is declared here keeps the ordinary lexical answer.
     let o = w.kb(&["--json", "sym", "LocalCommand.Begin"]);
     assert_eq!(code(&o), 0, "{}", common::stderr(&o));

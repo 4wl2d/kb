@@ -25,7 +25,7 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   `total_is_minimum` in JSON) instead of being reported as complete.
 - `kb find` takes PATH arguments, `-i`, `-g`, `--context N`, directories as globs, and `./` or
   absolute paths of the checkout. A bare identifier lists its declarations first in every
-  language and data files last, a long line shows the part that matched, and an invalid
+  language and data files last, a long line shows the part that matched (ripgrep: within its first 4,000 bytes), and an invalid
   regular expression is `INVALID_INPUT` with the reason instead of `TOOL_UNAVAILABLE`.
 - An existing PATH of `kb find` is searched as that file or directory and not as a glob:
   names with `[` or `*` work, `src` no longer includes `lib/src`, and an ignored directory
@@ -42,7 +42,8 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   nothing changed since the last complete sync, and three otherwise. kb compares the commit,
   `git status` with the metadata of the files it lists, the Git index, the submodules that
   are checked out, `codegraph.json`, `.git/info/exclude`, the program and the index database
-  with a record in its cache; where that says too little, every lookup syncs. Parallel
+  with a record in its cache; where that says too little (an embedded repository or a
+  submodule inside a submodule, for example), every lookup syncs. Parallel
   lookups share a sync and its outcome, and an index held by another process is waited for
   (up to 20 seconds) instead of answered from text. A sync has 300 seconds by default.
 - A CodeGraph index counts only for exactly the code root, not for a nested work tree. When

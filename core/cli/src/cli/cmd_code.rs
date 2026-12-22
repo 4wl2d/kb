@@ -155,14 +155,19 @@ pub(super) enum Sighting {
     Absent(usize),
 }
 
-pub(super) fn sighting(ws: &agent::Workspace, name: &str) -> Sighting {
+/// The whole-word scan for `name`, with the deadline of the first `sym` tool.
+fn occurrences(ws: &agent::Workspace, name: &str) -> Result<grep::Occurrences> {
     let timeout = ws
         .registry
         .config
         .route_named(Capability::Sym.as_str())
         .first()
         .map_or(60, |tool| tool.timeout());
-    let Ok(found) = grep::occurrences(&ws.roots, name, timeout) else {
+    grep::occurrences(&ws.roots, name, timeout)
+}
+
+pub(super) fn sighting(ws: &agent::Workspace, name: &str) -> Sighting {
+    let Ok(found) = occurrences(ws, name) else {
         return Sighting::Unknown;
     };
     if !found.declarations.is_empty() {
@@ -525,13 +530,26 @@ pub fn callers(ctx: &Ctx, args: &CallersArgs) -> Result<CommandOutput> {
         && declared_elsewhere(&ws, &args.symbol);
     let mut found = outcome.found;
     let mut items = outcome.items;
+    let mut at_least = outcome.at_least;
     // The member is used, but no use writes it with this type's name.
     let mut member_only = false;
     if textual_only && owner(&args.symbol).is_some() {
         // A member of a type that is not declared here: only the lines that write the
         // dotted name are its uses, not the same-named member of another type.
-        let written = grep::written_as(&args.symbol);
-        items.retain(|item| item.detail.as_deref().is_some_and(|d| d.contains(written)));
+        if at_least {
+            // Of a file with many uses of the member not all were read.
+            let uses = occurrences(&ws, &args.symbol)?;
+            at_least = uses.at_least;
+            let tool = &outcome.source.id;
+            items = uses
+                .hits
+                .into_iter()
+                .map(|h| grep::caller(h, tool))
+                .collect();
+        } else {
+            let written = grep::written_as(&args.symbol);
+            items.retain(|item| item.detail.as_deref().is_some_and(|d| d.contains(written)));
+        }
         found = !items.is_empty();
         member_only = !found;
     }
@@ -553,7 +571,7 @@ pub fn callers(ctx: &Ctx, args: &CallersArgs) -> Result<CommandOutput> {
             ),
         );
     }
-    answer.at_least = outcome.at_least;
+    answer.at_least = at_least;
     answer.items = items;
     answer.total = outcome.total.unwrap_or_default();
     // A few call sites are what gets read next: show them with the answer.

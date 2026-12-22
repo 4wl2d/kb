@@ -362,8 +362,8 @@ directory or to the root of the checkout.
   A tool for which another exit code is a normal answer lists it in `ok_exit`.
 * **Exit 129, 130 or 143** without an answer: kb was told to stop (`SIGHUP`, `SIGINT`,
   `SIGTERM`), or the process that started it disappeared (129), and it ended the command.
-  stderr names the log of the output until then. Use `nohup` or `&` for a command that
-  has to outlive its shell.
+  stderr names the log of the output until then. Use `nohup`, or `&` in a script, for
+  a command that has to outlive its shell.
 
 ## TOOL_UNAVAILABLE and tools.toml
 

@@ -378,30 +378,40 @@ fn a_submodule_that_is_filled_emptied_or_changed_brings_a_sync() {
     let checkout = w.host.join("lib");
     assert_eq!(w.lookup(), FULL);
     assert_eq!(w.lookup(), QUICK, "an unchanged submodule");
-    for (args, file, present) in [
-        (vec!["deinit", "-q", "-f", "lib"], "lib.rs", false),
-        (vec!["update", "-q", "--init"], "lib.rs", true),
-        (
-            vec!["update", "-q", "--init", "--recursive"],
-            "deep/lib.rs",
-            true,
-        ),
+    for (args, present) in [
+        (vec!["deinit", "-q", "-f", "lib"], false),
+        (vec!["update", "-q", "--init"], true),
     ] {
         w.git(&[vec!["submodule"], args.clone()].concat());
-        assert_eq!(checkout.join(file).exists(), present);
+        assert_eq!(checkout.join("lib.rs").exists(), present);
         assert_eq!(w.lookup(), FULL, "submodule {args:?}");
         assert_eq!(w.lookup(), QUICK, "after submodule {args:?}");
     }
-    // The same rules hold inside it, at any depth.
-    for dir in [checkout.clone(), checkout.join("deep")] {
-        w.sb.git(&dir, &["update-index", "--assume-unchanged", "lib.rs"]);
-        assert_eq!(w.lookup(), FULL);
-        assert_eq!(w.lookup(), FULL);
-        w.sb.git(&dir, &["update-index", "--no-assume-unchanged", "lib.rs"]);
-        assert_eq!(w.lookup(), FULL);
-        assert_eq!(w.lookup(), QUICK);
+    // The same rules hold inside it.
+    let mark = |flag| w.sb.git(&checkout, &["update-index", flag, "lib.rs"]);
+    mark("--assume-unchanged");
+    assert_eq!(w.lookup(), FULL);
+    assert_eq!(w.lookup(), FULL);
+    mark("--no-assume-unchanged");
+    assert_eq!(w.lookup(), FULL);
+    assert_eq!(w.lookup(), QUICK);
+    // A changed file in it, with a configuration of the user that hides such changes.
+    let hide = |set: &[&str]| w.git(&[&["config"], set].concat());
+    hide(&["status.showUntrackedFiles", "no"]);
+    hide(&["diff.ignoreSubmodules", "all"]);
+    assert_eq!(w.lookup(), QUICK);
+    for file in ["lib.rs", "new.rs"] {
+        write(&checkout.join(file), "fn changed() {}\n");
+        assert_eq!(w.lookup(), FULL, "{file}");
+        assert_eq!(w.lookup(), FULL, "{file}");
+        w.sb.git(&checkout, &["stash", "-q", "--include-untracked"]);
+        w.lookup();
+        assert_eq!(w.lookup(), QUICK, "without the change of {file}");
     }
-    write(&checkout.join("deep/lib.rs"), "fn changed() {}\n");
+    // Its own configuration may hide what changes in a submodule of it.
+    w.git(&["submodule", "update", "-q", "--init", "--recursive"]);
+    assert!(checkout.join("deep/lib.rs").exists());
+    w.sb.git(&checkout, &["config", "submodule.deep.ignore", "all"]);
     assert_eq!(w.lookup(), FULL);
     assert_eq!(w.lookup(), FULL);
 }

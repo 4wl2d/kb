@@ -713,6 +713,8 @@ pub struct Occurrences {
     pub declarations: Vec<Hit>,
     /// Tracked and untracked, non-ignored files of the code root.
     pub searched: usize,
+    /// Some file holds more matches than `hits` has of it.
+    pub at_least: bool,
 }
 
 impl Occurrences {
@@ -753,7 +755,16 @@ pub fn occurrences(roots: &Roots, name: &str, timeout: u64) -> Result<Occurrence
         hits: scan.hits,
         declarations: scan.declarations,
         searched,
+        at_least: !scan.cut.is_empty(),
     })
+}
+
+/// The answer to `callers` for one textual use.
+pub fn caller(hit: Hit, tool: &str) -> Item {
+    Item::new("caller", tool)
+        .at(hit.path, Some(hit.line))
+        .detail(hit_detail(&hit.text))
+        .confidence("lexical")
 }
 
 /// Whole-word uses of a name in the tracked and untracked files, and which of them
@@ -1110,15 +1121,7 @@ pub fn lexical(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &CodeQuery) -> 
                 .collect();
             outcome.found = !defs.is_empty() || !uses.is_empty();
             if q.capability == Capability::Callers {
-                outcome.items = uses
-                    .into_iter()
-                    .map(|h| {
-                        Item::new("caller", &tool.id)
-                            .at(h.path, Some(h.line))
-                            .detail(hit_detail(&h.text))
-                            .confidence("lexical")
-                    })
-                    .collect();
+                outcome.items = uses.into_iter().map(|h| caller(h, &tool.id)).collect();
             } else {
                 let files: BTreeSet<String> = uses
                     .iter()
@@ -1134,9 +1137,10 @@ pub fn lexical(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &CodeQuery) -> 
                 outcome.items = per_file
                     .into_iter()
                     .map(|(path, (first, n))| {
+                        let more = if cut.contains(&path) { "+" } else { "" };
                         Item::new("affected", &tool.id)
                             .at(path, Some(first))
-                            .detail(format!("{n} reference(s) to `{name}`"))
+                            .detail(format!("{n}{more} reference(s) to `{name}`"))
                             .confidence("lexical")
                     })
                     .collect();

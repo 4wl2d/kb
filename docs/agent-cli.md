@@ -107,7 +107,8 @@ Bounded answer text uses the effective `--lines` limit and at most 200 character
 line. Overlong locations keep their filename suffix and line, a name next to code text is
 clipped to 80 characters, and an item's code text keeps at least 120 characters after a
 long path, so a matched line is not cut to a stub that has to be asked for again. Of a
-line that is longer, `find` shows the part around the match. `--json`
+line that is longer, `find` shows the part around the match; ripgrep prints the first
+4,000 bytes of a line, so of a match beyond them only the location is given. `--json`
 returns the complete selected fields in the `kb.cli.v1` envelope, which is written on one
 line for an answer; the text of a line that a text search matched (`detail` of its `match`,
 `reference`, `caller` and `definition` items) is at most 500 characters there too. The
@@ -520,8 +521,8 @@ Running a build or a test suite again only to read its output is expensive, so `
   `SIGHUP` sent to kb are passed on to that group; after three seconds what is left of it is
   killed, and kb exits with 128 plus the signal number. The deadline ends a command in the
   same way. When the process that started kb disappears, the command is ended too, or not
-  started at all, so that no build keeps running for a caller that is gone; start kb with `nohup`, or in the
-  background of a script (`&`), when it is meant to go on.
+  started at all, so that no build keeps running for a caller that is gone; start kb with
+  `nohup`, or in the background of a script (`&`), when it is meant to go on.
 
 ### Connecting a new tool
 
@@ -561,7 +562,7 @@ Git index (a sparse checkout and marked files are recorded there), the submodule
 checked out, `codegraph.json`, `.git/info/exclude`, the program and the index database; the
 record of the last sync is in the KB's cache. A Git command that rewrites the Git index
 without another change costs one sync. Where all that says too little (no Git work tree, an
-embedded repository, a changed submodule, a file marked assume-unchanged, one marked
+embedded repository, a changed submodule, one checked out inside another, a file marked assume-unchanged, one marked
 skip-worktree that exists all the same, a `codegraph.json` with `include`), every lookup
 syncs. The sync itself compares every file with the index, so it also finds what Git does
 not see, such as a changed target of a link that leaves the work tree: run

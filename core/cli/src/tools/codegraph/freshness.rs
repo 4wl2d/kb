@@ -12,13 +12,14 @@
 //! own:
 //! - the Git index: a sparse checkout that adds or removes files and the marks
 //!   assume-unchanged and skip-worktree are written there;
-//! - the submodules, at any depth: `git status` says the same for one that is not checked out
-//!   and one at the recorded commit. Of a checkout, its Git index and `info/exclude` count;
+//! - the submodules: `git status` says the same for one that is not checked out and one at
+//!   the recorded commit. Of a checkout, its Git index and `info/exclude` count;
 //! - `info/exclude` and `codegraph.json`, which can take tracked files out of the index.
 //!
 //! No digest exists, and every lookup syncs, where Git does not tell enough: embedded
-//! repositories, changed submodules, marked files, a `codegraph.json` that includes ignored
-//! files, and wherever something cannot be read.
+//! repositories, changed submodules, submodules checked out inside a submodule (its
+//! `submodule.<name>.ignore` can hide their changes), marked files, a `codegraph.json` that
+//! includes ignored files, and wherever something cannot be read.
 //!
 //! What stays unseen until the next sync: a changed target of a symbolic link that leaves the
 //! work tree, a new `core.excludesFile` that matches tracked files, a file that a sparse
@@ -52,6 +53,12 @@ pub fn digest(root: &Path, program: &Path, submodules: &[String]) -> Option<Stri
     let status = Git::new(root)
         .run_bytes_limited(
             &[
+                // Unlike the options, these also reach the `git status` that Git starts
+                // inside a submodule, whatever the user's configuration says.
+                "-c",
+                "status.showUntrackedFiles=all",
+                "-c",
+                "diff.ignoreSubmodules=none",
                 "status",
                 "--porcelain=v2",
                 "--branch",
@@ -130,8 +137,8 @@ fn submodule_git_dir(checkout: &Path) -> Option<Option<PathBuf>> {
 }
 
 /// The submodules that the Git index of `root` lists, and theirs, as far as they are checked
-/// out. `None` when Git was told not to report every change to a tracked file:
-/// assume-unchanged files, and skip-worktree files that exist.
+/// out. `None` when Git may not report every change to a tracked file: assume-unchanged
+/// files, skip-worktree files that exist, and a submodule checked out inside another.
 pub fn submodules(root: &Path) -> Option<Vec<String>> {
     let mut found = Vec::new();
     let mut checkouts = vec![String::new()];
@@ -154,6 +161,9 @@ pub fn submodules(root: &Path) -> Option<Vec<String>> {
             if entry[1..].starts_with(b" 160000 ") {
                 let path = format!("{prefix}{}", std::str::from_utf8(path).ok()?);
                 if submodule_git_dir(&root.join(&path))?.is_some() {
+                    if !prefix.is_empty() {
+                        return None;
+                    }
                     checkouts.push(format!("{path}/"));
                 }
                 found.push(path);
@@ -392,7 +402,8 @@ impl Turn {
 
     /// The outcome of another process's sync that also answers a lookup `asked` at that
     /// time: a success that began later saw the same files, and after a failure that came
-    /// later another try would only repeat the wait.
+    /// later another try would only repeat the wait. One from the future was written before
+    /// the clock was set back and says nothing.
     pub fn outcome_since(&self, asked: SystemTime) -> Option<Outcome> {
         let mut text = String::new();
         self.lock.as_ref()?.read_to_string(&mut text).ok()?;
@@ -402,7 +413,7 @@ impl Turn {
         } else {
             last.ended
         };
-        (seen >= asked).then_some(last.outcome)
+        (seen >= asked && last.ended <= SystemTime::now()).then_some(last.outcome)
     }
 
     /// Leave the outcome of a sync that began at `began` for those who wait.
@@ -582,6 +593,10 @@ mod tests {
         last().ended(before, &failure);
         assert_eq!(last().outcome_since(now), Some(failure));
         assert_eq!(last().outcome_since(later), None, "an old failure");
+        // Written before the clock was set back.
+        let ahead = serde_json::json!({"began": later, "ended": later, "outcome": {"Ok": null}});
+        fs::write(&cache.lock, ahead.to_string()).unwrap();
+        assert_eq!(last().outcome_since(now), None, "{ahead}");
         last().ended(now, &Ok(()));
         assert_eq!(last().outcome_since(before), Some(Ok(())));
         fs::write(&cache.lock, "{").unwrap();

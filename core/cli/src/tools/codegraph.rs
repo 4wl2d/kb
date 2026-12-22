@@ -412,6 +412,9 @@ impl Index<'_> {
         let mut pause = Duration::from_millis(100);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.overlong());
+            }
             let (tool, program) = (self.tool, &self.program);
             let out = run(tool, program, self.roots, &args, left, STDOUT_BYTES).map_err(|e| {
                 if e.details["kind"] == "timeout" {
@@ -838,6 +841,22 @@ mod tests {
             parse_status(&json!({}), &roots()).describe(true),
             "no index"
         );
+    }
+
+    #[test]
+    fn a_sync_without_time_left_did_not_finish() {
+        let registry = Registry {
+            config: crate::model::tools::ToolsConfig::defaults(),
+            file: None,
+        };
+        let index = Index {
+            registry: &registry,
+            tool: &registry.config.tools[0],
+            program: "no-such-program".into(),
+            roots: &roots(),
+        };
+        // As after a long wait for the sync of another process.
+        assert_eq!(index.sync(Instant::now()), Err(index.overlong()));
     }
 
     #[test]
