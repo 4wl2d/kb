@@ -33,6 +33,13 @@ pub const BUILD_SCRIPT: &str = "core/cli/build.rs";
 /// Directory trees whose regular files are build inputs.
 pub const SOURCE_TREES: [&str; 1] = ["core/cli/src"];
 
+/// Whether `root` holds engine sources at all. A KB checkout without them pins its engine
+/// only by the versions in `core/release.toml` and is served by the installed `kb`; one with
+/// some of the build inputs missing is a damaged engine checkout.
+pub fn has_sources(root: &Path) -> bool {
+    root.join("core/cli/Cargo.toml").exists() || SOURCE_TREES.iter().any(|t| root.join(t).exists())
+}
+
 /// Lowercase hex SHA-256 of `bytes`, hashing CRLF as LF.
 fn content_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

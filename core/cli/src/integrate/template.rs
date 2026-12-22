@@ -177,17 +177,22 @@ pub struct RenderedFile {
     pub bytes: Vec<u8>,
 }
 
+/// The KB checkout lacks the template file or directory `path`.
+pub fn missing(path: &str) -> KbError {
+    KbError::new(
+        ErrorCode::NotFound,
+        format!("template `{path}` does not exist in the KB checkout"),
+    )
+    .with_hint("restore core/templates and core/skills from the release that core/release.toml names; a KB checkout without engine sources (core/cli) needs them too")
+}
+
 /// Render every file under the KB-root-relative directory `dir`, sorted by output path.
 /// Symlinks and unreadable entries are errors; a missing directory is `NOT_FOUND`.
 pub fn render_dir(kb_root: &Path, dir: &str, vars: &Vars) -> Result<Vec<RenderedFile>> {
     let src = WorkingTreeSource::new(kb_root);
     let abs = crate::util::safe_join(kb_root, dir)?;
     if !abs.is_dir() {
-        return Err(KbError::new(
-            ErrorCode::NotFound,
-            format!("template directory `{dir}` does not exist in the KB checkout"),
-        )
-        .with_hint("the engine checkout is incomplete; restore core/ from upstream"));
+        return Err(missing(dir));
     }
     let (entries, issues) = src.list(&[dir.to_string()])?;
     if let Some(i) = issues.first() {
@@ -238,13 +243,7 @@ pub fn render_file(name: &str, rel: &str, bytes: Vec<u8>, vars: &Vars) -> Result
 /// Read one KB-root-relative template file and render it (its `.tmpl` suffix is dropped).
 pub fn render_one(kb_root: &Path, path: &str, vars: &Vars) -> Result<RenderedFile> {
     let src = WorkingTreeSource::new(kb_root);
-    let bytes = src.read_path(path)?.ok_or_else(|| {
-        KbError::new(
-            ErrorCode::NotFound,
-            format!("template `{path}` does not exist in the KB checkout"),
-        )
-        .with_hint("the engine checkout is incomplete; restore core/ from upstream")
-    })?;
+    let bytes = src.read_path(path)?.ok_or_else(|| missing(path))?;
     let rel = path.rsplit('/').next().unwrap_or(path);
     render_file(path, rel, bytes, vars)
 }

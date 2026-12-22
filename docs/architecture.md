@@ -463,7 +463,8 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   reading commands: no pull/merge/rebase/reset/checkout/stash/submodule update.
 * **Engine compatibility**: before interpreting a snapshot, kb reads `core/release.toml` at
   that revision; a different `engine_version`, `document_schema`, `index_schema` or `protocol`
-  → `UPDATE_REQUIRED`. `kb doctor` (check `snapshot-engine`) applies the same test to the
+  → `UPDATE_REQUIRED` (for a KB checkout without engine sources, §9, `engine_version` may
+  differ). `kb doctor` (check `snapshot-engine`) applies the same test to the
   approved tip and the host pin from the mirror: `fail` for the revision `--snapshot auto`
   selects, `warn` for the other, `skip` when neither is known.
 * **Snapshot key** = sha256 over profile, profile config path, normalized source identity,
@@ -592,10 +593,27 @@ invocation first selects the engine that reads the checkout:
   runtime the retired launcher built in the checkout (`<root>/.cache/runtime/<fp>/kb`), in
   place of the process: `exec` on Unix; on Windows a child with inherited standard streams
   whose exit status is passed on (Ctrl+C reaches the child; the parent outlives it). The
-  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`; a runtime that does not report the
-  fingerprint it was selected for fails with `RUNTIME_INCOMPATIBLE` instead of selecting
-  again. A checkout without complete engine sources is pinned only by its manifest's
-  versions, which the engine checks (`RUNTIME_INCOMPATIBLE`), and runs in-process.
+  child gets `KB_ROOT` and `KB_SELECTED_FINGERPRINT`. A `kb` that is itself the runtime
+  selected for the checkout but was built from other sources fails with
+  `RUNTIME_INCOMPATIBLE` instead of starting itself again. Engines from before that
+  variable hand it on to the programs they start, so a `kb` found with it set selects as
+  usual and counts (`<fingerprint>:<n>`); after 5 selections in a row it stops with the same
+  error, which ends a runtime that is only a script calling `kb`.
+* **Checkouts without engine sources** hold the project layer (`project/`, `.gitignore`),
+  `core/release.toml`, `core/templates` and `core/skills`, but no `core/cli`, `Cargo.toml`,
+  `Cargo.lock` or `rust-toolchain.toml`. They have no fingerprint and no runtime: the
+  installed `kb` serves them in-process, and they pin it only by the versions in
+  `core/release.toml`. The contract versions (`document_schema`, `protocol`, `index_schema`,
+  `skill_protocol`) must equal the running engine's, or every command fails with
+  `RUNTIME_INCOMPATIBLE`; `engine_version` may differ, for the checkout and for the
+  snapshots it reads (§6). `kb engine info` reports `pinned_by: "manifest"` with the runtime
+  status `this-binary` or `incompatible` (and the `mismatches`); `engine bootstrap`,
+  `install`, `package` and `fingerprint` have nothing to work on and say so
+  (`CONFIG_INVALID`); `kb doctor` skips the engine divergence, and the skill bundle when
+  `core/skills` is missing too. Without `core/templates` or `core/skills`, `propose begin`
+  and `integrate --generate` fail with `NOT_FOUND`. The generated bundle names the
+  `engine_version` of the manifest, whichever `kb` renders it. A checkout with only part of
+  the engine sources also runs in-process, but under the exact rule.
 * **Store.** `KB_RUNTIME_DIR`, else `%LOCALAPPDATA%\kb\runtime` (Windows),
   `$XDG_DATA_HOME/kb/runtime` when set, `~/Library/Application Support/kb/runtime` (macOS)
   or `~/.local/share/kb/runtime`. Runtimes are content-addressed (`<fp>/{kb,BUILD-INFO}`),

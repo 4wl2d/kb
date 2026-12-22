@@ -125,12 +125,14 @@ Two different causes share this code; `details` tells them apart.
 `{field, snapshot, runtime}`):
 
 * **Cause**: the selected revision's `core/release.toml` has a different `engine_version`,
-  `document_schema`, `index_schema` or `protocol` than the running runtime.
+  `document_schema`, `index_schema` or `protocol` than the running runtime. In a KB checkout
+  without engine sources a different `engine_version` alone is no mismatch.
 * **Fix**: update the KB checkout to that revision through review, then bootstrap its engine
   explicitly (`kb engine bootstrap` or `kb engine install ...`), or select
   `--snapshot pinned`. `kb doctor` reports this ahead of time as the `snapshot-engine`
   check (`fail` when the revision `--snapshot auto` selects needs another engine, `warn` for
-  the other of approved tip and host pin).
+  the other of approved tip and host pin). For a KB checkout without engine sources update
+  the installed kb instead (`kb self update`).
 
 ## SNAPSHOT_NOT_FOUND
 
@@ -215,7 +217,7 @@ is `INVALID_INPUT` (64) and fetches nothing.
 |---|---|---|
 | `git` | Git version against `min_git` | install a newer Git |
 | `kb-root` | KB root and `core/release.toml` versions | — |
-| `runtime` | the runtime `kb` selected (`BUILD-INFO`) | run through `kb`, not a copied binary |
+| `runtime` | the runtime `kb` selected (`BUILD-INFO`), or that the installed `kb` serves a checkout without engine sources | run through `kb`, not a copied binary; `warn`: only part of the engine sources is there |
 | `profile` | the profile config (`fail` before `init`) | [initialize](#project_not_initialized) or fix `project/project.toml` |
 | `knowledge` | working-tree validation counts | `kb validate` |
 | `source` | the remote and the approved tip: `approved tip <rev>` when this run fetched it (`--online`), else `last known approved tip <rev>`; local `HEAD` ahead/behind | add the remote; `kb sync` when the tip was never fetched |
@@ -226,8 +228,8 @@ is `INVALID_INPUT` (64) and fetches nothing.
 | `index` | cache statistics and `PRAGMA quick_check` | `warn` after a rebuild or recovery; `fail`: `kb index --rebuild` |
 | `tools` | the tool registry (`<profile>/tools.toml` or the built-in defaults) and which tool would answer each routed request here | `fail`: the registry is invalid or nothing available answers a request; `warn`: symbol requests answer only lexically (git grep) or a check program is missing ([tools](#tool_unavailable-and-toolstoml)) |
 | `code-index` | the live CodeGraph index of the code root, when a routed `codegraph` tool is available | `warn`: no index (`codegraph init --yes <root>`) or an incomplete one (`codegraph index <root>`); `skip`: no routed codegraph tool is available |
-| `skill`, `bundle` | installed skill protocol in the host; generated bundle drift | [DRIFT_DETECTED](#drift_detected) |
-| `engine` | engine-owned paths against the recorded upstream base | [ENGINE_DIVERGED](#engine_diverged) |
+| `skill`, `bundle` | installed skill protocol in the host; generated bundle drift | [DRIFT_DETECTED](#drift_detected); `bundle` is `skip` in a checkout without engine sources and `core/skills` |
+| `engine` | engine-owned paths against the recorded upstream base | [ENGINE_DIVERGED](#engine_diverged); `skip` in a checkout without engine sources |
 
 ## ROUTING_TESTS_FAILED
 
@@ -413,10 +415,14 @@ and exits with verify's code.
 
 * **Symptom** (exit 50, with a JSON envelope): `the running kb binary does not match the local engine manifest`, `details.mismatches[]` = `{field, manifest, runtime}`.
 * **Cause**: a runtime binary was started directly for a checkout whose engine it is not (engine
-  selection never does that), or a kbw-era runtime built from other sources.
+  selection never does that), or a kbw-era runtime built from other sources. In a KB checkout
+  without engine sources: the installed `kb` has other contract versions than its
+  `core/release.toml`.
 * **Fix**: run plain `kb`, which selects the engine built from the checkout's own engine
   sources; `kb engine info` shows which runtime serves it. If that runtime is missing, `kb`
-  says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)).
+  says so ([RUNTIME_NOT_BOOTSTRAPPED](#runtime_not_bootstrapped)). For a checkout without
+  engine sources update kb (`kb self update`) when it is the older one, else update
+  `core/release.toml`, `core/templates` and `core/skills` together through review.
 
 ## UPDATE_CONFLICT and UPDATE_FAILED
 
@@ -462,7 +468,10 @@ the source of truth.
 `kb engine info` shows the installed `kb` (version, target, path), the runtime store, the
 checkout it found (and how: `--root`, `KB_ROOT`, the checkout itself or a `.kb` mount), the
 checkout's engine fingerprint and which runtime serves it (`this-binary`, `store`, `legacy`
-for one the retired `kbw` built, or `missing`). These errors are ordinary protocol errors:
+for one the retired `kbw` built, or `missing`). For a checkout without engine sources there
+is no fingerprint: the status is `this-binary` or `incompatible`, and `engine bootstrap`,
+`install` and `fingerprint` answer `CONFIG_INVALID` because there is nothing to build or
+install. These errors are ordinary protocol errors:
 an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
 ### RUNTIME_NOT_BOOTSTRAPPED

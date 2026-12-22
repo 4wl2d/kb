@@ -191,6 +191,10 @@ Reading commands never build, install or switch engines and never regenerate ski
 mismatch of the caller's `--skill-protocol` is a separate error, `SKILL_OUTDATED` (exit 23):
 the running agent must re-read the skill or start a new session.
 
+A KB checkout without engine sources ([architecture.md](architecture.md), section 9) is read
+by the installed `kb`; for it only the contract versions count, a different `engine_version`
+alone is no mismatch.
+
 `kb doctor` checks this ahead of time (check `snapshot-engine`): it reads `core/release.toml`
 of the approved tip and of the host pin from the mirror (never the KB checkout) and fails
 when the revision `--snapshot auto` selects needs another engine, warns when only the other

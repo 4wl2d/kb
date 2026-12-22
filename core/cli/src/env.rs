@@ -43,7 +43,8 @@ impl Env {
                 format!("cannot read {}: {e}", manifest_path.display()),
             )
         })?;
-        let manifest = ReleaseManifest::parse(&text)?;
+        let manifest = ReleaseManifest::parse(&text)
+            .map_err(|e| e.with_hint(crate::versions::runtime_hint(&kb_root)))?;
         let cache_dir = match std::env::var_os("KB_CACHE_DIR") {
             Some(v) if !v.is_empty() => absolutize(&cwd, Path::new(&v)),
             _ => kb_root.join(".cache"),

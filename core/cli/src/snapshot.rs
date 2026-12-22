@@ -32,7 +32,7 @@ use crate::util::FieldHasher;
 use crate::util::PathExt;
 use crate::versions::{
     ENGINE_VERSION, INDEX_SCHEMA, MANIFEST_PATH, PARSER_VERSION, ReleaseManifest,
-    check_snapshot_compat,
+    check_snapshot_compat, snapshot_hint,
 };
 use mirror::{LOCAL_HEAD_REF, Mirror, RemoteFetch, ahead_behind, is_full_oid};
 
@@ -166,6 +166,7 @@ pub fn resolve(
     check_engine(
         source.as_ref(),
         revision.as_deref().unwrap_or("working-tree"),
+        &env.kb_root,
     )?;
     let config = corpus::load_config(source.as_ref(), loc)?;
     let overlay = if req.include_proposals && revision.is_some() {
@@ -607,15 +608,16 @@ fn resolve_pin(pin: &PinInfo, kb: Option<&Git>, mirror: Option<&Mirror>) -> Resu
     })
 }
 
-/// Read `core/release.toml` of a snapshot and require this engine to serve it.
-fn check_engine(source: &dyn SourceTree, label: &str) -> Result<()> {
+/// Read `core/release.toml` of a snapshot and require the engine running for the KB checkout
+/// at `root` to serve it.
+fn check_engine(source: &dyn SourceTree, label: &str, root: &Path) -> Result<()> {
     let incompatible = |why: String| {
         KbError::new(
             ErrorCode::UpdateRequired,
             format!("snapshot {label} cannot be interpreted by this engine: {why}"),
         )
         .with_details(json!({ "revision": label }))
-        .with_hint("update the KB checkout to that revision through review and re-run kb")
+        .with_hint(snapshot_hint(root))
     };
     let bytes = source
         .read_path(MANIFEST_PATH)?
@@ -623,7 +625,7 @@ fn check_engine(source: &dyn SourceTree, label: &str) -> Result<()> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| incompatible(format!("{MANIFEST_PATH} is not UTF-8")))?;
     let manifest = ReleaseManifest::parse(text).map_err(|e| incompatible(e.message))?;
-    check_snapshot_compat(&manifest, label)
+    check_snapshot_compat(&manifest, label, root)
 }
 
 /// Content digest of the working-tree snapshot (profile content + engine manifest).

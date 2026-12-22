@@ -27,7 +27,7 @@ use crate::error::{ErrorCode, KbError, Result};
 use crate::model::{Harness, ProfileConfig, ProfileLocation, SkillConfig, SkillSnapshot};
 use crate::source::{SourceTree, WorkingTreeSource};
 use crate::util::{atomic_write, safe_join, sha256_hex};
-use crate::versions::{ENGINE_VERSION, SKILL_PROTOCOL};
+use crate::versions::{ENGINE_VERSION, MANIFEST_PATH, ReleaseManifest, SKILL_PROTOCOL};
 
 /// Canonical skill sources (KB-root-relative).
 pub const SKILL_SOURCE_DIR: &str = "core/skills/kb";
@@ -370,7 +370,21 @@ pub fn kb_command(kb_path: &str) -> String {
     }
 }
 
-fn skill_vars(config: &ProfileConfig, skill: &SkillConfig, layout: &Layout) -> Vars {
+/// The engine version a bundle names: the one the KB checkout pins, so that checkouts
+/// without engine sources generate the same bundle with every kb that serves them.
+fn pinned_engine_version(kb_root: &Path) -> String {
+    std::fs::read_to_string(kb_root.join(MANIFEST_PATH))
+        .ok()
+        .and_then(|text| ReleaseManifest::parse(&text).ok())
+        .map_or_else(|| ENGINE_VERSION.to_string(), |m| m.engine_version)
+}
+
+fn skill_vars(
+    config: &ProfileConfig,
+    skill: &SkillConfig,
+    layout: &Layout,
+    engine_version: &str,
+) -> Vars {
     let snapshot_arg = match skill.snapshot {
         SkillSnapshot::Auto => "",
         SkillSnapshot::Latest => " --snapshot latest",
@@ -389,7 +403,7 @@ fn skill_vars(config: &ProfileConfig, skill: &SkillConfig, layout: &Layout) -> V
         .text("kb_path", skill.kb_path.clone())
         .text("kb", kb_command(&skill.kb_path))
         .text("skill_protocol", SKILL_PROTOCOL.to_string())
-        .text("engine_version", ENGINE_VERSION)
+        .text("engine_version", engine_version)
         .text("default_intent", skill.default_intent.as_str())
         .text("notes", notes)
         .text("agents_skill_path", format!("{agents_dir}/SKILL.md"))
@@ -413,7 +427,8 @@ pub fn render_bundle(
     harnesses.sort();
     harnesses.dedup();
     let layout = layout(&harnesses);
-    let mut vars = skill_vars(config, skill, &layout);
+    let engine_version = pinned_engine_version(kb_root);
+    let mut vars = skill_vars(config, skill, &layout, &engine_version);
     let source = WorkingTreeSource::new(kb_root);
     let core = if source.read_path(&loc.config)?.is_some() {
         let corpus = crate::corpus::load_corpus(&source, loc)?;
@@ -487,7 +502,7 @@ pub fn render_bundle(
     let manifest = BundleManifest {
         schema: BUNDLE_SCHEMA,
         skill_protocol: SKILL_PROTOCOL,
-        engine_version: ENGINE_VERSION.to_string(),
+        engine_version,
         harnesses,
         kb_path: skill.kb_path.clone(),
         core_source: core.as_ref().map(|_| layout.primary_source.into()),

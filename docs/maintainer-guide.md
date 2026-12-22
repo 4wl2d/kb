@@ -156,7 +156,7 @@ engine) and are compiled into the binary from `core/cli/src/versions.rs`.
 
 | version | kind | bump when | effect of a mismatch |
 |---|---|---|---|
-| `engine_version` | semver; equals `core/cli/Cargo.toml` `version` | every release | snapshot → `UPDATE_REQUIRED`; runtime vs checkout → `RUNTIME_INCOMPATIBLE`; release tag must be `v<engine_version>` |
+| `engine_version` | semver; equals `core/cli/Cargo.toml` `version` | every release | snapshot → `UPDATE_REQUIRED`; runtime vs checkout → `RUNTIME_INCOMPATIBLE` (neither for a KB checkout without engine sources); release tag must be `v<engine_version>` |
 | `document_schema` | integer (currently `2`, reads `1`/`2`) | format changes of records, registries or `project.toml` (with a migration) | unreadable file schema → `UNSUPPORTED_SCHEMA_VERSION`; snapshot contract mismatch → `UPDATE_REQUIRED` |
 | `protocol` | integer (`kb.cli.v<n>`) | an envelope field is removed or changes meaning; codes and exit codes stay stable within a version | snapshot → `UPDATE_REQUIRED` |
 | `index_schema` | integer | incompatible change of the SQLite layout | existing index rebuilt in place (`INDEX_REBUILT`); snapshot → `UPDATE_REQUIRED` |

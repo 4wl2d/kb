@@ -637,7 +637,13 @@ fn incompatible_engine_on_the_remote_requires_update_before_reading_knowledge() 
             ("project/project.toml", "this is not toml ["),
         ],
     );
+    // Without engine sources in the checkout the engine version alone is no obstacle: the
+    // revision is read, down to its broken config.
     let env = w.env();
+    let e = err_of(resolve(&env, None, SelectionRequest::Auto, false));
+    assert_eq!(e.code, ErrorCode::ConfigInvalid);
+    // A checkout with engine sources reads only snapshots of exactly its engine.
+    write(&w.kb.join("core/cli/Cargo.toml"), "# engine sources\n");
     let e = err_of(resolve(&env, None, SelectionRequest::Auto, false));
     assert_eq!(e.code, ErrorCode::UpdateRequired);
     assert_eq!(e.details["revision"], c2.as_str());

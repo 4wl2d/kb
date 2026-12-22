@@ -6,7 +6,7 @@
 #
 # 1. Installs the kb release of the checkout's engine_version with the checkout's own
 #    install.sh; when that release cannot be installed (not published, no network), builds
-#    kb from the checkout itself with its pinned toolchain.
+#    kb from the checkout itself with its pinned toolchain (needs its engine sources).
 # 2. Runs `kb engine bootstrap`, the explicit step that builds the checkout's engine from
 #    source only when it differs from the installed kb (declared engine patches); otherwise
 #    it changes nothing.
@@ -21,6 +21,10 @@ kb_version=$(sed -n 's/^engine_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1
 }
 mkdir -p "$kb_bin"
 if ! sh "$kb_root/install.sh" --version "$kb_version" --dir "$kb_bin"; then
+    [ -f "$kb_root/core/cli/Cargo.toml" ] || {
+        printf '%s\n' "install-kb: kb $kb_version could not be installed from its release, and $kb_root has no engine sources to build it from" >&2
+        exit 1
+    }
     printf '%s\n' "install-kb: kb $kb_version could not be installed from its release; building kb from $kb_root" >&2
     kb_target=${KB_CARGO_TARGET_DIR:-$kb_root/.cache/cargo-target}
     (cd "$kb_root" && rustup toolchain install &&

@@ -156,7 +156,8 @@ held-out acceptance and release gates are tracked in [the upgrade record](docs/u
   repositories (mobile, backend, libraries, shared contracts).
 * Host repositories mount the downstream as a Git submodule (conventionally `.kb`) or use a
   separate checkout, and run the installed `kb`, which reads the checkout with the engine
-  built from the checkout's own engine sources.
+  built from the checkout's own engine sources (a checkout without them is read by the
+  installed `kb` itself).
 * Engine changes come from upstream through a reviewed `kb update`; project adaptation
   happens in `project/`. `kb update divergence` reports unintended engine edits. This
   README is itself engine-owned: in a downstream, the product's own README is
@@ -361,7 +362,7 @@ are dry-runs unless given `--apply`.
 | `update abandon` | Show (dry-run) or, with `--apply`, remove a `kb-update/*` branch and its worktree; `--apply --force` also discards uncommitted files there | `kb update abandon kb-update/<ref> --apply` |
 | `schema` | Check (`--check`) or write (`--write`) the generated JSON Schemas | `kb schema --check` |
 | `version` | Engine and contract versions and the build fingerprint of the engine serving the checkout | `kb version` |
-| `engine info` | The installed `kb`, the runtime store, the checkout found, its engine fingerprint and which runtime serves it | `kb engine info` |
+| `engine info` | The installed `kb`, the runtime store, the checkout found, what pins its engine (fingerprint or manifest versions) and which runtime serves it | `kb engine info` |
 | `engine bootstrap` | Make sure a runtime serves the checkout, building its engine from source (pinned toolchain, `Cargo.lock`) when none does; prints the runtime directory | `kb engine bootstrap` |
 | `engine install` | Verify and activate a release archive of the checkout's engine: by default the release of its `engine_version` (digest from that release's `SHA256SUMS`), or `<archive-or-https-url> --sha256 <hex>` (or `--sha256-file <SHA256SUMS>`); checks entries, `BUILD-INFO` (version, target, fingerprint) and a smoke run | `kb engine install` |
 | `engine package` | Build the checkout's engine and write `kb-<version>-<target>.tar.gz` and its `.sha256` (`--target <triple>`) | `kb engine package dist` |

@@ -49,6 +49,19 @@ git remote add origin <your-git-host>/<org>/<kb-repo>.git
 git push -u origin main          # publish the product repository with the full history
 ```
 
+**Without engine sources.** A downstream may drop the engine and keep only `project/`,
+`.gitignore`, `core/release.toml`, `core/templates` and `core/skills` (remove `Cargo.toml`,
+`Cargo.lock`, `rust-toolchain.toml`, `core/cli`, `core/providers` and, if you like, `docs`
+together). Every developer's installed `kb` then reads the KB directly: no runtime is built
+or installed, and `core/release.toml` pins only the contract versions, not the exact engine
+([architecture.md](architecture.md), section 9). `core/templates` and `core/skills` must
+stay at the release that `core/release.toml` names: `kb propose begin` and
+`kb integrate --generate` read them. Keep `install.sh` as well when CI uses the shipped
+templates (they install that release with it). `kb engine bootstrap` and `kb engine install`
+do not apply. `kb update prepare` runs its steps with the installed `kb`, and every engine
+file you removed and the upstream changed is a conflict (remove it again); moving these
+files to a newer release by hand, in one reviewed change, does the same.
+
 `origin` must be the product repository: it is the approved source that every knowledge
 query checks. The `upstream` remote is only a convenience; `kb update` takes the upstream
 URL explicitly.

@@ -18,9 +18,10 @@ use crate::error::KbError;
 use crate::git::Git;
 use crate::host::{self, HostContext};
 use crate::index::Index;
-use crate::integrate::generate::{plan_generate, skill_config_path};
+use crate::integrate::generate::{SKILL_SOURCE_DIR, plan_generate, skill_config_path};
 use crate::integrate::{Action, SkillState, skill_status};
 use crate::knowledge::{Freshness, PinSource};
+use crate::launcher::fingerprint::has_sources;
 use crate::launcher::store::BuildInfo;
 use crate::model::{
     Profile, ProfileConfig, ProfileLocation, Registry, SkillSnapshot, UPSTREAM_FILE, UpstreamConfig,
@@ -32,7 +33,7 @@ use crate::util::PathExt;
 use crate::validate::validate_corpus;
 use crate::versions::{
     BUILD_FINGERPRINT, CompiledVersions, ENGINE_VERSION, MANIFEST_PATH, ReleaseManifest,
-    check_snapshot_compat,
+    check_snapshot_compat, snapshot_hint,
 };
 
 /// Outcome of one check.
@@ -371,10 +372,19 @@ fn check_runtime(env: &Env) -> Check {
         )
         .hint("run the checkout through plain `kb`; `kb engine info` shows which runtime serves it")
         .details(details),
+        Err(_) if has_sources(&env.kb_root) => Check::warn(
+            "runtime",
+            format!(
+                "the checkout's engine sources are incomplete, so kb {ENGINE_VERSION} serves it by the versions in {MANIFEST_PATH} alone"
+            ),
+        )
+        .hint("restore the engine sources from the upstream revision, or remove them all (core/cli, Cargo.toml, Cargo.lock, rust-toolchain.toml)")
+        .details(details),
         Err(_) => Check::ok(
             "runtime",
             format!(
-                "kb {ENGINE_VERSION} matches the engine manifest; the checkout has no complete engine sources to select an engine by"
+                "the checkout has no engine sources: kb {ENGINE_VERSION} serves it by the contract versions in {MANIFEST_PATH} (engine {})",
+                env.manifest.engine_version
             ),
         )
         .details(details),
@@ -732,7 +742,7 @@ fn snapshot_compat(
         .into_iter()
         .map(|(role, rev)| {
             let c = match &mirror {
-                Ok(Some(m)) => revision_compat(m.git(), &rev),
+                Ok(Some(m)) => revision_compat(m.git(), &rev, &env.kb_root),
                 Ok(None) => Compat::Unknown("the approved remote is not configured".into()),
                 Err(e) => Compat::Unknown(e.message.clone()),
             };
@@ -813,8 +823,6 @@ fn check_snapshot_engine(config_ok: bool, kb_git: bool, compat: Option<&Snapshot
         None => "`--snapshot auto` returns UPDATE_REQUIRED (the pin differs from the approved tip)"
             .to_string(),
     };
-    let update_hint = "update the KB checkout to that revision through review, then get the runtime \
-                       of its engine explicitly (`kb engine install` or `kb engine bootstrap`)";
     if let Some((role, rev, Compat::Incompatible(e))) = auto {
         return Check::fail(
             ID,
@@ -826,25 +834,26 @@ fn check_snapshot_engine(config_ok: bool, kb_git: bool, compat: Option<&Snapshot
                 why(e)
             ),
         )
-        .hint(e.hint.clone().unwrap_or_else(|| update_hint.to_string()))
+        .hint(e.hint.clone().unwrap_or_default())
         .details(details);
     }
-    let incompatible: Vec<String> = c
+    let incompatible: Vec<(String, &KbError)> = c
         .revisions
         .iter()
         .filter_map(|(role, rev, compat)| match compat {
-            Compat::Incompatible(e) => Some(format!(
+            Compat::Incompatible(e) => Some((format!(
                 "the {} {} needs another engine ({}), so `--snapshot {role}` returns UPDATE_REQUIRED",
                 role_word(role),
                 short(rev),
                 why(e)
-            )),
+            ), e)),
             _ => None,
         })
         .collect();
-    if !incompatible.is_empty() {
-        return Check::warn(ID, format!("{}; {auto_text}", incompatible.join("; ")))
-            .hint(update_hint)
+    if let Some((_, e)) = incompatible.first() {
+        let text: Vec<&str> = incompatible.iter().map(|(t, _)| t.as_str()).collect();
+        return Check::warn(ID, format!("{}; {auto_text}", text.join("; ")))
+            .hint(e.hint.clone().unwrap_or_default())
             .details(details);
     }
     let served: Vec<String> = c
@@ -880,12 +889,15 @@ fn check_snapshot_engine(config_ok: bool, kb_git: bool, compat: Option<&Snapshot
     .details(details)
 }
 
-fn revision_compat(git: &Git, rev: &str) -> Compat {
+fn revision_compat(git: &Git, rev: &str, kb_root: &Path) -> Compat {
     let incompatible = |why: String| {
-        Compat::Incompatible(KbError::new(
-            crate::error::ErrorCode::UpdateRequired,
-            format!("snapshot {rev} cannot be interpreted by this engine: {why}"),
-        ))
+        Compat::Incompatible(
+            KbError::new(
+                crate::error::ErrorCode::UpdateRequired,
+                format!("snapshot {rev} cannot be interpreted by this engine: {why}"),
+            )
+            .with_hint(snapshot_hint(kb_root)),
+        )
     };
     match git.resolve_commit(rev) {
         Ok(Some(_)) => {}
@@ -901,7 +913,7 @@ fn revision_compat(git: &Git, rev: &str) -> Compat {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return incompatible(format!("{MANIFEST_PATH} is not UTF-8"));
     };
-    match ReleaseManifest::parse(text).and_then(|m| check_snapshot_compat(&m, rev)) {
+    match ReleaseManifest::parse(text).and_then(|m| check_snapshot_compat(&m, rev, kb_root)) {
         Ok(()) => Compat::Ok,
         Err(e) if e.code == crate::error::ErrorCode::UpdateRequired => Compat::Incompatible(e),
         Err(e) => incompatible(e.message),
@@ -1025,6 +1037,12 @@ fn check_integration(
             }
         },
     };
+    if !has_sources(&env.kb_root) && !env.kb_root.join(SKILL_SOURCE_DIR).is_dir() {
+        let why = format!(
+            "no `{SKILL_SOURCE_DIR}` in this checkout: the skill bundle cannot be compared with its sources"
+        );
+        return (skill, Check::skip("bundle", why));
+    }
     let bundle = match plan_generate(&env.kb_root, loc) {
         Err(e) => Check::from_error("bundle", CheckStatus::Warn, &e),
         Ok(plan) if plan.is_clean() => Check::ok(
@@ -1056,6 +1074,12 @@ fn check_integration(
 }
 
 fn check_engine(env: &Env) -> Check {
+    if !has_sources(&env.kb_root) {
+        return Check::skip(
+            "engine",
+            "the checkout has no engine sources to compare with upstream",
+        );
+    }
     let bytes = match WorkingTreeSource::new(&env.kb_root).read_path(UPSTREAM_FILE) {
         Ok(Some(b)) => b,
         Ok(None) => {
