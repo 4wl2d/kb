@@ -52,8 +52,23 @@ id = "git-grep"
 adapter = "git-grep"
 "#;
 
-/// Maintenance capabilities of the same program, found through another path.
+/// Maintenance capabilities of the same program, found through another path; the first two
+/// keep an index of the KB itself.
 const MAINTENANCE: &str = r#"[[tool]]
+id = "kb-index-create"
+adapter = "exec"
+program = "{kb}/fake/link/codegraph"
+args = ["init", "--yes", "{kb}"]
+capabilities = ["kb-index-create"]
+version_args = []
+[[tool]]
+id = "kb-index-refresh"
+adapter = "exec"
+program = "{kb}/fake/link/codegraph"
+args = ["sync", "{kb}"]
+capabilities = ["kb-index-refresh"]
+version_args = []
+[[tool]]
 id = "index-create"
 adapter = "exec"
 program = "{kb}/fake/link/codegraph"
@@ -633,6 +648,27 @@ fn versions_of_many_tools_are_asked_once_per_program_and_kept_in_order() {
         }
     }
     assert_eq!(w.calls().len(), 3, "two versions and the broken one");
+}
+
+#[test]
+fn json_of_another_shape_is_not_an_unknown_symbol() {
+    let w = World::new(TOOLS);
+    for response in [
+        r#"{"targets": [{"name": "refresh", "filePath": "src/client.rs", "startLine": -1}]}"#,
+        r#"{"targets": [{"name": "refresh""#,
+    ] {
+        write(&w.fake("impact.json"), response);
+        let o = w.run(&["impact", "refresh"], &[]);
+        let text = stdout(&o);
+        assert!(
+            text.contains(
+                "note: codegraph failed: codegraph impact printed JSON kb does not understand: "
+            ),
+            "{text}{}",
+            stderr(&o)
+        );
+        assert!(!text.contains("codegraph did not find"), "{text}");
+    }
 }
 
 #[test]

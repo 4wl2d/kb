@@ -470,7 +470,8 @@ not the receiver; several declarations on one line are each seen; a name after `
 `extends` or `implements`, or inside an unclosed `<` is not declared there. A typed use
 such as `val x: Name` is a use and appears under `callers`.
 
-The codegraph adapter queries the host's own `.codegraph/` index. With `sync = "auto"` it
+The codegraph adapter queries the host's own `.codegraph/` index (or the directory that
+CodeGraph uses instead: `CODEGRAPH_DIR`, `.codegraph-wsl` under WSL). With `sync = "auto"` it
 runs `codegraph sync <root>` before a query, so answers describe the current work tree, and
 leaves the sync out only when nothing it would look at changed since the last complete one.
 kb decides that from the commit, `git status` with the metadata of every file it lists,
@@ -488,10 +489,10 @@ answer comes from the index as it is, with a note; otherwise the next tool answe
 kb never creates a tool index: create it once per checkout with
 `codegraph init --yes <host root>` (keep `.codegraph/` out of Git, for example in
 `.git/info/exclude`). When the registry has an `exec` capability that runs the same program
-with `init`, `sync` or `index` as its first argument, messages name that capability
-(`kb run <capability>`) instead. Only an index of exactly this code root counts: the tool
-would also answer from the index of a parent directory or of the main checkout of a nested
-work tree, which describes other files.
+with `init`, `sync` or `index` as its first argument, and with no other path than the code
+root (`{root}`), messages name that capability (`kb run <capability>`) instead. Only an
+index of exactly this code root counts: the tool would also answer from the index of a
+parent directory or of the main checkout of a nested work tree, which describes other files.
 
 `kb tools` starts no CodeGraph process: it says `index present` or `no index` from the
 database file, and a route names the tool that will answer

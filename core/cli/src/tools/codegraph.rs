@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::exec::exit_reason;
+use super::exec::{self, ExecRequest, exit_reason};
 use super::{
     CodeQuery, Outcome, Probe, Registry, Roots, ToolSpec, rel_to_code, resolve_program, tool_env,
     version_name,
@@ -130,8 +130,39 @@ fn database_file(tool: &ToolSpec, roots: &Roots) -> PathBuf {
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty() && name != "." && !name.contains(".."))
         .filter(|name| !name.contains(['/', '\\']))
-        .unwrap_or_else(|| ".codegraph".into());
+        .unwrap_or_else(|| {
+            directory_name(&roots.code, on_windows_drive(&roots.code) && under_wsl()).into()
+        });
     roots.code.join(name).join("codegraph.db")
+}
+
+/// Under WSL, the index of a checkout on a Windows drive may be kept apart from the one that
+/// CodeGraph for Windows has in the same directory. CodeGraph then prefers its own.
+fn directory_name(root: &Path, shared_with_windows: bool) -> &'static str {
+    if shared_with_windows && root.join(".codegraph-wsl").is_dir() {
+        ".codegraph-wsl"
+    } else {
+        ".codegraph"
+    }
+}
+
+/// Is `path` below `/mnt/<drive letter>`?
+fn on_windows_drive(path: &Path) -> bool {
+    let mut parts = path.iter().skip(1).map(|part| part.as_encoded_bytes());
+    path.has_root()
+        && parts.next() == Some(b"mnt")
+        && matches!(parts.next(), Some([drive]) if drive.is_ascii_alphabetic())
+}
+
+fn under_wsl() -> bool {
+    cfg!(target_os = "linux")
+        && (["WSL_DISTRO_NAME", "WSL_INTEROP"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            || std::fs::read_to_string("/proc/version").is_ok_and(|kernel| {
+                let kernel = kernel.to_lowercase();
+                kernel.contains("microsoft") || kernel.contains("wsl")
+            }))
 }
 
 /// Does the code root itself have an index? Read from the database file, no process runs.
@@ -140,7 +171,7 @@ pub fn index_present(tool: &ToolSpec, roots: &Roots) -> bool {
 }
 
 /// The command that does `action` (`init`, `sync`, `index`) for the code root: the project
-/// capability registered for the same program, else the tool's own command.
+/// capability registered for the same program and directory, else the tool's own command.
 pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &str) -> String {
     let own = program.canonical().ok();
     let registered = registry
@@ -156,7 +187,7 @@ pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &
                 .as_deref()
                 .and_then(|program| resolve_program(program, roots))
                 .and_then(|program| program.canonical().ok());
-            own.is_some() && theirs == own
+            own.is_some() && theirs == own && for_code_root(t, roots)
         })
         .flat_map(|t| &t.capabilities)
         .find(|name| Capability::routed(name).is_none());
@@ -168,6 +199,16 @@ pub fn maintenance(registry: &Registry, program: &Path, roots: &Roots, action: &
     }
 }
 
+/// Does a registered command work on the code root? It runs there, so without a path it does.
+fn for_code_root(tool: &ToolSpec, roots: &Roots) -> bool {
+    exec::expand(tool, roots, &ExecRequest::default()).is_ok_and(|args| {
+        args.iter()
+            .skip(1)
+            .filter(|arg| !arg.starts_with('-'))
+            .all(|path| same_directory(&roots.code.join(path), &roots.code))
+    })
+}
+
 fn json_of<T: DeserializeOwned>(out: &Captured, what: &str) -> Result<Option<T>> {
     if out.exit_code != 0 {
         return Err(KbError::invalid_input(format!(
@@ -175,8 +216,15 @@ fn json_of<T: DeserializeOwned>(out: &Captured, what: &str) -> Result<Option<T>>
             exit_reason(out.exit_code, &out.stderr)
         )));
     }
-    // A symbol the index does not know is reported as plain text, not JSON.
-    Ok(serde_json::from_slice(&out.stdout).ok())
+    match serde_json::from_slice(&out.stdout) {
+        Ok(answer) => Ok(Some(answer)),
+        // A symbol the index does not know is reported as plain text, not JSON.
+        Err(_) if !matches!(out.stdout.trim_ascii_start(), [b'{' | b'[', ..]) => Ok(None),
+        Err(e) => Err(KbError::invalid_input(format!(
+            "codegraph {what} printed JSON kb does not understand: {}",
+            crate::answer::clip(&crate::git::redact(&e.to_string()), 160)
+        ))),
+    }
 }
 
 /// `codegraph status <root> --json`: the one place that decides whether an index answers
@@ -869,6 +917,21 @@ mod tests {
             missing_symbol_suggestion("ℹ Symbol \"missing\" not found\n".as_bytes()),
             None
         );
+    }
+
+    #[test]
+    fn a_checkout_on_a_windows_drive_may_have_an_index_for_wsl() {
+        for path in ["/mnt/c", "/mnt/D/work/app"] {
+            assert!(on_windows_drive(Path::new(path)), "{path}");
+        }
+        for path in ["/mnt", "/mnt/wsl/app", "/home/mnt/c/app", "mnt/c", "/c/app"] {
+            assert!(!on_windows_drive(Path::new(path)), "{path}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(directory_name(t.path(), true), ".codegraph");
+        std::fs::create_dir(t.path().join(".codegraph-wsl")).unwrap();
+        assert_eq!(directory_name(t.path(), true), ".codegraph-wsl");
+        assert_eq!(directory_name(t.path(), false), ".codegraph");
     }
 
     #[test]
