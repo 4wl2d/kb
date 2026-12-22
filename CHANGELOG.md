@@ -40,10 +40,11 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
 
 - `sym`, `callers` and `impact <symbol>` start one CodeGraph process instead of five when
   nothing changed since the last complete sync, and three otherwise. kb compares the commit,
-  `git status` with the metadata of the files it lists, `codegraph.json`,
-  `.git/info/exclude`, the program and the index database with a record in its cache; where
-  that says too little, every lookup syncs. Parallel lookups share a sync, and an index held
-  by another process is waited for (up to 20 seconds) instead of answered from text.
+  `git status` with the metadata of the files it lists, the Git index, the submodules that
+  are checked out, `codegraph.json`, `.git/info/exclude`, the program and the index database
+  with a record in its cache; where that says too little, every lookup syncs. Parallel
+  lookups share a sync and its outcome, and an index held by another process is waited for
+  (up to 20 seconds) instead of answered from text. A sync has 300 seconds by default.
 - A CodeGraph index counts only for exactly the code root, not for a nested work tree. When
   a sync fails, the note gives the reason, and messages name the project capability that
   creates or syncs the index. `sym Type.member` finds what the index stores as
