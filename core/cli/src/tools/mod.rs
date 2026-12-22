@@ -12,9 +12,10 @@ pub mod exec;
 pub mod grep;
 pub mod provider;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -170,6 +171,49 @@ pub fn probe(tool: &ToolSpec, roots: &Roots, ask_version: bool) -> Probe {
         set_version(&mut p, tool, &command, &version_of(&command));
     }
     p
+}
+
+/// Version commands `kb tools` runs at the same time.
+const PROBES_AT_ONCE: usize = 8;
+
+/// [`probe`] with versions for a whole registry, in its order: side by side, and once for
+/// entries that share a program.
+pub fn probe_all(tools: &[ToolSpec], roots: &Roots) -> Vec<Probe> {
+    let mut probes: Vec<Probe> = tools.iter().map(|t| resolve(t, roots)).collect();
+    let wanted: Vec<Option<VersionCommand>> = tools
+        .iter()
+        .zip(&probes)
+        .map(|(tool, probe)| version_command(tool, probe))
+        .collect();
+    let commands: Vec<&VersionCommand> = wanted
+        .iter()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let next = AtomicUsize::new(0);
+    let versions: BTreeMap<&VersionCommand, Result<String>> = std::thread::scope(|scope| {
+        let ask = || {
+            let mut answers = Vec::new();
+            while let Some(command) = commands.get(next.fetch_add(1, Ordering::Relaxed)) {
+                answers.push((*command, version_of(command)));
+            }
+            answers
+        };
+        let workers: Vec<_> = (0..commands.len().min(PROBES_AT_ONCE))
+            .map(|_| scope.spawn(ask))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a version probe does not panic"))
+            .collect()
+    });
+    for ((tool, probe), command) in tools.iter().zip(&mut probes).zip(&wanted) {
+        if let Some(command) = command {
+            set_version(probe, tool, command, &versions[&command]);
+        }
+    }
+    probes
 }
 
 /// Is the tool's program here? Runs nothing.

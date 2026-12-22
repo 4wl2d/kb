@@ -1023,6 +1023,10 @@ pub struct CheckArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ToolsArgs {
+    /// Every route and capability on as few lines as they need, and the tools that are
+    /// missing; not bounded by --lines
+    #[arg(long)]
+    pub brief: bool,
     /// Maximum lines of text output (minimum 5, capped at 200, default 30)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(5..))]
     pub lines: Option<u64>,

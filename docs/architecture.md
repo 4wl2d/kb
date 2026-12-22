@@ -874,7 +874,9 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   through `verify` (only with a host repository; otherwise a note says they were skipped). `--plan` runs nothing. Failure of any part: `CHECKS_FAILED` (46).
   Commands come only from the registry; nothing a record supplies is executed (ADR 0015).
 * **`tools`** lists routes (and the tool that would answer), tools with adapter,
-  capabilities, version, availability and the CodeGraph index state; it never syncs.
+  capabilities, version, availability and whether the code root has a CodeGraph index. It
+  asks for the versions of at most 8 programs at a time and starts no CodeGraph process.
+  `--brief` prints every capability as a word list, outside the `--lines` bound.
   **`doctor`** adds `tools` (fail when a routed capability has no available tool, warn when
   symbol requests fall back to lexical answers or a check program is missing) and
   `code-index` (warn when the routed CodeGraph index is absent or incomplete).

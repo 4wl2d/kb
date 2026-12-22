@@ -68,7 +68,7 @@ modules) and the integration suites in `core/cli/tests/`:
 | `trust_workflow.rs`, `verify_workflow.rs` | stamps/drift/ledger/freshness and probes over real staged/committed inputs |
 | `evaluation.rs` | labeled routing metrics, chronological history, missingness and determinism |
 | `agent_cli.rs` | the agent commands (`sym`, `callers`, `impact <symbol>`, `doc`, `find`, `check`, `tools`): routing through the tool registry, fallbacks with notes, `NOT_FOUND` with the answer printed, forced and invalid routes, bounded and sorted answers, checks run without a shell (`--plan` runs nothing, `CHECKS_FAILED`), changed-knowledge validation and the knowledge part of `doc` and `impact`; a labeled shell stand-in replaces CodeGraph |
-| `code_index.rs` | the live CodeGraph index (unix only, a stand-in that records its calls): which changes bring a sync and which lookups skip it, one sync for parallel lookups, a held index, failed and overlong syncs, an index of another tree, an unwritable cache |
+| `code_index.rs` | the live CodeGraph index (unix only, a stand-in that records its calls): which changes bring a sync and which lookups skip it, one sync for parallel lookups, a held index, failed and overlong syncs, an index of another tree, an unwritable cache; `kb tools` and `--brief` |
 
 The optional provider crate has synthetic native-output tests and an end-to-end deadline
 test (`core/providers/tests/deadline.rs`): it drives the real `kb-code-provider` binary with

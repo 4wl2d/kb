@@ -36,7 +36,7 @@ describes.
 | `kb find "<text>" [--regex] [--glob GLOB]...` | matching lines, at most 20 per file; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. Bare Kotlin and Java identifier searches put code before imports and packages, and rotate through files within each group | route `find` |
 | `kb check [FILE...] [--base REV] [--plan]` | the result of the checks for the changed files | registry command tools, knowledge validation, declared probes |
 | `kb run <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
-| `kb tools` | the routes, the tools and whether each is available here | registry |
+| `kb tools [--brief]` | the routes, the tools and whether each is available here; `--brief` names every project capability in one word list | registry |
 | `kb doctor` | the environment, including `tools` and `code-index` | all |
 
 Common options: `--lines N` (minimum 5, default 30, values above 200 are capped with a
@@ -492,6 +492,17 @@ with `init`, `sync` or `index` as its first argument, messages name that capabil
 (`kb run <capability>`) instead. Only an index of exactly this code root counts: the tool
 would also answer from the index of a parent directory or of the main checkout of a nested
 work tree, which describes other files.
+
+`kb tools` starts no CodeGraph process: it says `index present` or `no index` from the
+database file, and a route names the tool that will answer
+(`git-grep (route: codegraph → git-grep; codegraph: no index)`). `kb doctor` checks the
+state of the index (`code-index`).
+
+`kb tools --brief` is the view for choosing a capability: the routes, all project
+capabilities as one list of words under `kb run <capability> -- <args>` (with a line of
+their own only for those whose description mentions `registered`, `lease` or `SimLock`) and
+the tools that are not available, with the reason. `--lines` does not apply to it, and with
+`--json` it returns the usual answer with every row.
 
 kb starts every tool with telemetry, update checks and daemons disabled
 (`CODEGRAPH_TELEMETRY=0`, `CODEGRAPH_NO_UPDATE_CHECK=1`, `CODEGRAPH_NO_DAEMON=1`,

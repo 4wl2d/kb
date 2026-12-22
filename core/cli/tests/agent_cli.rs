@@ -822,10 +822,27 @@ fn tools_reports_routes_and_availability() {
             .unwrap_or_default()
             .to_string()
     };
-    assert!(detail("route", "sym").starts_with("codegraph (route: codegraph → git-grep)"));
-    assert!(detail("tool", "codegraph").contains("index as is, complete · available"));
+    // The route names the tool that will answer: without an index that is the next one.
+    assert_eq!(
+        detail("route", "sym"),
+        "git-grep (route: codegraph → git-grep; codegraph: no index)"
+    );
+    assert!(detail("tool", "codegraph").ends_with(" · no index · available"));
     assert!(detail("tool", "lint").contains("unavailable"));
-    assert!(!w.calls().contains("sync"), "kb tools never syncs an index");
+    let notes = v["result"]["notes"].to_string();
+    assert!(
+        notes.contains("codegraph: create the index with `codegraph init --yes "),
+        "{notes}"
+    );
+
+    write(&w.host.join(".codegraph/codegraph.db"), "synthetic");
+    let text = stdout(&w.kb(&["tools"]));
+    assert!(
+        text.contains("route  sym  codegraph (route: codegraph → git-grep)\n"),
+        "{text}"
+    );
+    assert!(text.contains(" · index present · available\n"), "{text}");
+    assert_eq!(w.calls(), "", "kb tools does not start CodeGraph");
 }
 
 #[test]

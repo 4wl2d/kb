@@ -1,5 +1,5 @@
 //! How a lookup uses the live CodeGraph index: when it syncs first, when it may skip that,
-//! what happens while another process holds the index.
+//! what happens while another process holds the index, and what `kb tools` says about it.
 //! A shell script stands in for CodeGraph and records its calls (synthetic answers,
 //! labeled). It is a POSIX script, so these tests run on Unix only; the unit tests of the
 //! adapter also run on Windows.
@@ -431,6 +431,11 @@ fn a_missing_index_names_the_command_that_creates_it() {
         notes.contains("create it with `kb run index-create`"),
         "{notes}"
     );
+    let tools = stdout(&w.run(&["tools"], &[]));
+    assert!(
+        tools.contains("create the index with `kb run index-create`"),
+        "{tools}"
+    );
     let doctor = json(&w.run(&["--json", "doctor"], &[]));
     let check = doctor["result"]["checks"]
         .as_array()
@@ -530,4 +535,117 @@ fn a_cut_caller_list_says_how_many_there_are() {
     let text = stdout(&w.run(&["callers", "refresh"], &[]));
     assert!(text.contains("\n-- 1 of 41 (truncated"), "{text}");
     assert!(!text.contains("--file"), "one definition: {text}");
+}
+
+#[test]
+fn the_brief_view_names_every_capability_on_a_few_lines() {
+    let mut tools = String::from(TOOLS);
+    let mut add = |name: &str, program: &str, description: &str| {
+        tools.push_str(&format!(
+            "[[tool]]\nid = \"{name}\"\nadapter = \"exec\"\nprogram = \"{program}\"\ncapabilities = [\"{name}\"]\nversion_args = []\ndescription = \"{description}\"\n"
+        ));
+    };
+    let names: Vec<String> = (0..300).map(|n| format!("capability-{n}")).collect();
+    for name in &names {
+        add(name, "sh", "synthetic capability of a release");
+    }
+    add("device-test", "sh", "synthetic test on a registered device");
+    add("gone", "kb-no-such-program", "synthetic missing tool");
+    let w = World::new(&tools);
+    let o = w.run(&["tools", "--brief"], &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = stdout(&o);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for name in names
+        .iter()
+        .map(String::as_str)
+        .chain(["device-test", "gone"])
+    {
+        assert!(words.contains(&name), "{name}: {text}");
+    }
+    for line in [
+        "sym  codegraph (route: codegraph → git-grep)",
+        "find  git-grep (route: git-grep)",
+        "device-test  synthetic test on a registered device",
+        "gone  unavailable: `kb-no-such-program` is not an executable file on this machine",
+        "kb run <capability> -- <args>",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    assert_eq!(text.matches("gone").count(), 1, "{text}");
+    assert!(!text.contains("of a release"), "{text}");
+    assert!(text.lines().all(|l| l.chars().count() <= 200), "{text}");
+    assert_eq!(
+        text.lines().last(),
+        Some("For descriptions use kb tools --lines 200. Preview checks with kb check --plan.")
+    );
+    // JSON stays the answer envelope, with every row.
+    let answer = w.result(&["tools", "--brief"]);
+    assert_eq!(answer["answer"], "kb.answer.v1");
+    assert_eq!(answer["truncated"], false);
+    assert_eq!(answer["shown"], answer["total"]);
+    assert!(answer["shown"].as_u64().unwrap() > 600, "{answer:#}");
+}
+
+#[test]
+fn versions_of_many_tools_are_asked_once_per_program_and_kept_in_order() {
+    let mut tools = String::from("schema = 1\n");
+    for n in 0..24 {
+        let program = if n % 2 == 0 { "even" } else { "odd" };
+        let args = if n == 23 { "[\"bad\"]" } else { "[\"-V\"]" };
+        tools.push_str(&format!(
+            "[[tool]]\nid = \"t{n}\"\nadapter = \"exec\"\nprogram = \"{{kb}}/fake/{program}\"\ncapabilities = [\"c{n}\"]\nversion_args = {args}\n"
+        ));
+    }
+    let w = World::new(&tools);
+    for program in ["even", "odd"] {
+        executable(
+            &w.fake(program),
+            &format!(
+                "#!/bin/sh\n# SYNTHETIC tool with a version.\necho {program} >> \"$(dirname \"$0\")/calls.log\"\n[ \"$1\" = -V ] || exit 3\necho {program} 2.0\n"
+            ),
+        );
+    }
+    let answer = w.result(&["tools", "--lines", "200"]);
+    let rows: Vec<(&str, &str)> = answer["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "tool")
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap(),
+                item["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 24);
+    for (n, (id, detail)) in rows.iter().enumerate() {
+        assert_eq!(*id, format!("t{n}"));
+        if n == 23 {
+            assert!(
+                detail.contains("unavailable: `{kb}/fake/odd bad` failed: exit 3"),
+                "{detail}"
+            );
+        } else {
+            let program = if n % 2 == 0 { "even" } else { "odd" };
+            assert!(detail.starts_with(&format!("{program} 2.0 · ")), "{detail}");
+        }
+    }
+    assert_eq!(w.calls().len(), 3, "two versions and the broken one");
+}
+
+#[test]
+fn an_empty_knowledge_base_is_named_by_the_doc_route() {
+    let w = World::new(TOOLS);
+    let doc = |w: &World| {
+        let answer = w.result(&["tools"]);
+        let rows = answer["items"].as_array().unwrap().clone();
+        let row = rows.iter().find(|row| row["name"] == "doc").unwrap();
+        row["detail"].as_str().unwrap().to_string()
+    };
+    assert!(!doc(&w).contains("0 records"), "{}", doc(&w));
+    fs::remove_dir_all(w.kb.join("project/knowledge")).unwrap();
+    write(&w.kb.join("project/knowledge/README.md"), "# Records\n");
+    assert!(doc(&w).ends_with("; 0 records)"), "{}", doc(&w));
 }
