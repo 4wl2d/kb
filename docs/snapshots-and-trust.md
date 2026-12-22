@@ -219,7 +219,7 @@ KB repository is written. `kb sync` states this and checks it:
   index/<profile>.sqlite.lock             lock for index initialization and recovery
   index/<profile>.sqlite.corrupt-<pid>-<nanos>   damaged index kept for inspection
   wt-stat-<profile>.json                  working-tree stat cache
-  runs/<time>-<pid>-<n>-<tool>.log        full output of kb run and kb check commands (private, 30 kept)
+  runs/<time>-<pid>-<n>-<tool>.log        full output of kb run and kb check commands (private; the newest 30 are kept)
   codegraph/<16 hex>.json                 last complete CodeGraph sync of one code root
   codegraph/<16 hex>.lock                 lock that lets one kb at a time sync that index
 <KB root>/.cache/engine-stamp              warm-path stamp of the engine fingerprint (engine runtimes

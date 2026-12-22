@@ -114,8 +114,9 @@ running once. Their output is therefore evidence and not a lookup result. No amo
 output ends them; a failure shows the lines that locate it and the end of the output; all
 of it stays in a private log in the cache, whose path the answer names. A `kb run` command
 that ran and failed is `COMMAND_FAILED` (47), distinct from `TOOL_UNAVAILABLE` (65): the
-caller has to fix the code, not the tool setup. A command never outlives the caller that
-waits for it: kb passes signals on and notices when its parent process is gone.
+caller has to fix the code, not the tool setup. A command does not outlive the caller that
+waits for it: kb passes signals on and notices when the process that started it is gone.
+Only a kb that is itself killed with `SIGKILL` leaves its command running.
 
 ### Feature documentation
 

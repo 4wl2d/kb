@@ -308,10 +308,10 @@ as written; `find` also matches parts of words and ignores letter case for a tex
 lower case, so it can show another spelling of a name that `does not occur`.
 
 Exit codes: 0 success; 16 `NOT_FOUND` (no definition, symbol or match; the answer is still
-printed); 46 `CHECKS_FAILED`; 65 `TOOL_UNAVAILABLE` (no connected tool could answer;
-`details.attempts` says why); 11 `CONFIG_INVALID` for an invalid `tools.toml`; the usual
-knowledge codes for `doc` and the knowledge part of `impact`. Full table:
-[protocol.md](protocol.md).
+printed); 46 `CHECKS_FAILED`; 47 `COMMAND_FAILED` (the command of `kb run` failed; the answer
+is printed); 65 `TOOL_UNAVAILABLE` (no connected tool could answer; `details.attempts` says
+why); 11 `CONFIG_INVALID` for an invalid `tools.toml`; the usual knowledge codes for `doc` and
+the knowledge part of `impact`. Full table: [protocol.md](protocol.md).
 
 ## Tool registry
 
@@ -461,9 +461,10 @@ A tool may also print the native item protocol, which `output = "json"` reads wi
 any mapping: `{"items": [{"kind": "...", "name": "...", "path": "...", "line": 1,
 "detail": "..."}], "found": true, "state": "index fresh", "notes": ["..."]}` (all members
 optional except `items`). Plain text printed instead of the configured JSON (a "not found"
-message) is an empty answer with that text as a note; exit codes outside `ok_exit` are
-tool failures, and routing falls back to the next tool. When no later tool answers a
-`kb run`, the failure is the answer: see below.
+message) is an empty answer with its first line as a note; exit codes outside `ok_exit` are
+tool failures, and routing falls back to the next tool. When every tool of a `kb run` that
+ran failed, the first failure is the answer: see below. A tool that ran and found nothing is
+an answer, with the failure of another one as a note.
 
 **Project capabilities.** A capability an `exec` tool declares that is not a built-in
 request becomes a project command: `kb run <capability> [args...]`, routed like the
@@ -486,35 +487,40 @@ Running a build or a test suite again only to read its output is expensive, so `
   stderr. Of a longer failure kb shows the lines that locate it, in their order: compiler
   errors with their `-->` line, `path:line:column:` messages, panics with the lines after
   them (the message, `left` and `right`), failed tests, exceptions, `Diff in`, `What went
-  wrong`. Warnings appear only when nothing worse was found, and progress lines and
-  generic advice only when the room is not needed. The patterns are heuristics, so some of
-  the end is always shown. Of a longer success kb shows the first quarter and the end.
+  wrong`. Warnings appear only when nothing worse was found. The progress lines of Cargo
+  and Gradle, passed tests and generic advice are left out even when there is room for
+  them. The patterns are heuristics, so some of the end is always shown. Of a longer
+  success kb shows the first quarter and the end.
   `… N lines omitted` stands wherever lines are left out. Indentation is kept.
 * **The full output** of both streams, in the order in which it arrived, is in a log file
   under `.cache/runs/` of the KB checkout (`$KB_CACHE_DIR/runs/`). The answer names it when
   lines are left out or cut and when the command failed (`meta.logs[]` in JSON). The files
-  hold at most 64 MiB each and are not redacted; on Unix only the user can read them. About
-  30 remain. A log that cannot be written is a note, never a failure.
+  hold at most 64 MiB each and are not redacted; on Unix only the user can read them. The
+  newest 30 remain, and all of a kb process that still runs. A log that cannot be written
+  is a note, never a failure.
 * **No output on stdout.** A command that exits 0 without a line on stdout succeeded:
   `<capability> finished with exit 0 and no output`. When it wrote only to stderr, as `cargo`
   and Python's `unittest` do, the answer shows the last useful lines from there. Next to
   stdout a few lines of stderr are shown, warnings first (for `grep` and `json` output one
-  line, as a note). An accepted exit code other than 0 without output means that nothing
-  was found.
+  line, as a note). Whatever is not shown, such as Cargo's progress, lines that are no
+  match or text instead of JSON, is in the log that the answer then names. An accepted exit
+  code other than 0 without output means that nothing was found.
 * **`--detail`** prints the lines themselves, without item prefixes, up to 200 of them and
-  each up to 4000 characters long. A successful command exits 0 also when lines are left
-  out; the end then says how many are shown and where the log is. `--json` stays the
+  each up to 4000 characters long; notes and the path of the log come after them. A
+  successful command exits 0 also when lines are left out; the end then says how many are
+  shown. `--json` stays the
   envelope.
 * **Limits.** These commands are not ended by the amount of their output: kb keeps the first
-  and the last 8 MiB of each stream in memory and counts the lines between them. (JSON
+  and the last 8 MiB of each stream in memory and counts the lines between them. A note
+  says so, because the cause of a failure may stand there: search the log for it. (JSON
   output beyond 16 MiB cannot be read and is an error.) kb waits for the command itself, not
   for background processes that keep its output open. At the deadline the answer holds what
   was printed until then.
 * **Stopping.** On Unix the command runs in its own process group. `SIGTERM`, `SIGINT` and
   `SIGHUP` sent to kb are passed on to that group; after three seconds what is left of it is
   killed, and kb exits with 128 plus the signal number. The deadline ends a command in the
-  same way. When the process that started kb disappears, the command is ended too, so that
-  no build keeps running for a caller that is gone; start kb with `nohup`, or in the
+  same way. When the process that started kb disappears, the command is ended too, or not
+  started at all, so that no build keeps running for a caller that is gone; start kb with `nohup`, or in the
   background of a script (`&`), when it is meant to go on.
 
 ### Connecting a new tool
