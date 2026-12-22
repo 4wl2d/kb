@@ -9,7 +9,7 @@ operation is covered in [downstream.md](downstream.md).
 
 | requirement | source of truth | notes |
 |---|---|---|
-| Rust `1.98.1` with `rustfmt`, `clippy` | `rust-toolchain.toml`, `core/release.toml` `rust_toolchain` | rustup selects it automatically; without rustup, the `rustc` on `PATH` must report exactly this version or `kb engine bootstrap` fails with `TOOLCHAIN_MISMATCH` |
+| Rust `1.98.1` with `rustfmt`, `clippy` | `rust-toolchain.toml`, `core/release.toml` `rust_toolchain` | rustup selects it automatically; `kb engine bootstrap` uses the `rustc` on `PATH` when it reports exactly this version, else the toolchain of this version that rustup has installed (`rustup run`), else it fails with `TOOLCHAIN_MISMATCH` |
 | Git ≥ `2.38.0` | `core/release.toml` `min_git` | `kb update check` predicts conflicts with `git merge-tree --write-tree`; `kb doctor` checks the version |
 | `shellcheck` | CI | lints `install.sh`, the deprecated `kbw` forwarder and the shipped CI and hook shell templates |
 | macOS SDK headers | — | the bundled SQLite is compiled from source; if headers are not found, `export SDKROOT="$(xcrun --show-sdk-path)"` (`kb engine bootstrap` and `package` do this for their builds) |

@@ -474,6 +474,16 @@ is no fingerprint: the status is `this-binary` or `incompatible`, and `engine bo
 install. These errors are ordinary protocol errors:
 an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
+### No KB in a linked work tree
+
+* **Symptom** (exit 11, `CONFIG_INVALID`): `the linked work tree <dir> has no KB checkout of its own; the one of the enclosing checkout, <kb>, is not used for it`.
+* **Cause**: `git worktree add` created the work tree inside another checkout and its `.kb` is
+  empty (submodules are not checked out in a new work tree) or missing. Older versions of
+  `kb` silently read the enclosing checkout's KB, which may be another revision than this
+  work tree pins.
+* **Fix**: `git -C <dir> submodule update --init -- .kb`, or choose the KB explicitly with
+  `--root <kb>` or `KB_ROOT`; the pin is then still read from this work tree's `HEAD`.
+
 ### RUNTIME_NOT_BOOTSTRAPPED
 
 * **Symptom** (exit 54): `no runtime for engine 0.1.0 (fingerprint <fp>) of the KB checkout <root>; normal commands never build or download an engine`.
@@ -497,9 +507,11 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 
 * **Symptom** (exit 56): `rustc <x> is not the pinned toolchain 1.98.1 (core/release.toml rust_toolchain) ...`
 * **Cause**: the `rustc` selected in the KB root is not `rust_toolchain` from
-  `core/release.toml` (which equals `rust-toolchain.toml`).
-* **Fix**: install the pinned toolchain (rustup reads `rust-toolchain.toml` automatically), or
-  install a release runtime instead. `KB_ALLOW_TOOLCHAIN_MISMATCH=1` builds anyway and prints
+  `core/release.toml` (which equals `rust-toolchain.toml`), and rustup, if it is there, does
+  not have that release installed. (Another `rustc` in front of rustup's on PATH is fine as
+  long as rustup has the pinned one: kb then builds through `rustup run`.)
+* **Fix**: install the pinned toolchain (`rustup toolchain install <version>`; kb never
+  installs one), or install a release runtime instead. `KB_ALLOW_TOOLCHAIN_MISMATCH=1` builds anyway and prints
   `warning[TOOLCHAIN_MISMATCH]`; such a runtime is not the reproducible build.
 
 ### ARTIFACT_INVALID
@@ -530,6 +542,9 @@ an envelope in JSON mode, `error[<CODE>]: ...` on stderr otherwise.
 * `RUNTIME_INCOMPATIBLE` (50) naming a runtime "selected for engine fingerprint ...": the
   store holds a wrong binary under that fingerprint. Remove that runtime directory and run
   `kb engine bootstrap` or `kb engine install` again.
+* `RUNTIME_INCOMPATIBLE` (50) "stopped after 5 engine selections in a row": the runtime starts
+  `kb` again. Either it is a script and not an engine (replace it as above), or a script or
+  hook that an old engine runs calls `kb` in a loop.
 
 ### Installing and updating kb
 

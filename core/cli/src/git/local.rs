@@ -390,9 +390,6 @@ mod tests {
     fn no_repository_up_to_the_root_is_outside() {
         let t = tempfile::tempdir().unwrap();
         // The temporary directory itself may lie on another file system than `/`.
-        assert!(matches!(
-            discover(t.path()),
-            Found::Outside | Found::Unsure
-        ));
+        assert!(matches!(discover(t.path()), Found::Outside | Found::Unsure));
     }
 }

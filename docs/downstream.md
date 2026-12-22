@@ -106,7 +106,9 @@ level of the current directory (or `--host`), or the superproject when you run i
 KB submodule itself. The registry repo of the host comes from `.kb.toml repo = "<id>"` or
 from matching the host's remote URLs against `remotes` in `project/registry/repos.toml`
 (scheme, credentials and a trailing `.git` are ignored). Linked worktrees of a host are
-supported.
+supported: mount the KB in each of them (`git submodule update --init -- .kb`), or name one
+checkout for all with `--root` or `KB_ROOT`. A linked worktree that lies inside the host's
+own directory does not take the KB of the enclosing checkout by itself.
 
 ### 4.1 Git submodule (conventional `.kb`)
 

@@ -271,7 +271,7 @@ as `validate` diagnostics and as the context reason `SNAPSHOT_INVALID`, not as a
 | `UPDATE_FAILED` | 53 | runtime/update | a step of `update prepare` failed; the worktree is kept | inspect `details.output`, fix there, or discard with `kb update abandon <branch> --apply` (add `--force` for uncommitted changes) |
 | `RUNTIME_NOT_BOOTSTRAPPED` | 54 | runtime/update | no runtime serves the checkout's engine fingerprint (first use, an engine edit, or a checkout moved to another engine); normal commands never build or download one (unless `KB_AUTO_BOOTSTRAP=1`) | `kb engine install` (release runtime) or `kb engine bootstrap` (source build); `details` names the checkout, its engine and the running kb |
 | `BOOTSTRAP_FAILED` | 55 | runtime/update | the source build failed, cargo is missing, the engine inputs changed during the build, or the built binary failed the smoke test (it must report this `engine_version` and fingerprint); an earlier runtime is unchanged | read the build output; bootstrap again once edits are finished |
-| `TOOLCHAIN_MISMATCH` | 56 | runtime/update | `rustc` (as selected in the checkout) is not the pinned `rust_toolchain` (a warning instead when `KB_ALLOW_TOOLCHAIN_MISMATCH=1`) | install the pinned toolchain (rustup reads `rust-toolchain.toml`) |
+| `TOOLCHAIN_MISMATCH` | 56 | runtime/update | `rustc` (as selected in the checkout) is not the pinned `rust_toolchain` and rustup does not have that release installed either (a warning instead when `KB_ALLOW_TOOLCHAIN_MISMATCH=1`) | install the pinned toolchain (`rustup toolchain install <version>`); kb never installs one |
 | `ARTIFACT_INVALID` | 57 | runtime/update | a release archive failed verification (digest, entries, `BUILD-INFO`, smoke test), or no archive exists for this platform; the active runtime or installed kb is unchanged | never bypass the digest; for engine patches use `kb engine bootstrap` |
 | `PACKAGE_FAILED` | 58 | runtime/update | `kb engine package` could not build, smoke-test or write the archive | read the message |
 | `GIT_ERROR` | 60 | environment | a Git command failed or the repository state changed mid-command | read the (credential-redacted) message; retry |
@@ -348,6 +348,11 @@ is the default of `--snapshot auto`, and its `repo`/`pin` feed host identificati
 [snapshots-and-trust.md](snapshots-and-trust.md).
 
 ## Engine selection and the environment
+
+The checkout is `--root`, else `KB_ROOT`, else the nearest directory upwards from the current
+directory (then from `--host`) that is a KB checkout or mounts one at `.kb`; the search ends
+at the top of a linked work tree that lies inside another checkout (`CONFIG_INVALID` when
+that work tree has no KB of its own).
 
 Before a command runs, `kb` selects the engine that reads the checkout (architecture §9): the
 running binary when it was built from the checkout's engine sources or the checkout has none,

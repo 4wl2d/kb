@@ -40,16 +40,7 @@ impl Checkout {
             env.as_deref().map(Path::new),
             global.host.as_deref(),
         )
-        .ok_or_else(|| {
-            KbError::new(
-                ErrorCode::ConfigInvalid,
-                format!(
-                    "no KB checkout here: neither {} nor a directory above it has {MANIFEST_PATH} or .kb/{MANIFEST_PATH}",
-                    cwd.display()
-                ),
-            )
-            .with_hint("run kb inside a KB checkout or a host repository that mounts one at .kb, or pass --root <dir>")
-        })?;
+        .ok_or_else(|| resolve::not_found(cwd, global.host.as_deref()))?;
         Checkout::at(found.dir, found.source)
     }
 
@@ -349,7 +340,7 @@ pub fn ensure_runtime(
             co.engine_version
         ),
     );
-    let bin = cargo::build(&co.root, fp, None, &target_dir)?;
+    let bin = cargo::build(&co.root, fp, &rustc, None, &target_dir)?;
     // An input edited while cargo ran may or may not be compiled in.
     let after = fingerprint::compute(&co.root)
         .map_err(|e| fail(format!("cannot hash the engine inputs: {e}")))?;
@@ -611,6 +602,7 @@ fn package(global: &GlobalOpts, a: &EnginePackageArgs) -> Result<CommandOutput> 
     let bin = cargo::build(
         &co.root,
         &fp,
+        &rustc,
         a.target.as_deref(),
         &cargo::target_dir(&cwd, &co.root),
     )

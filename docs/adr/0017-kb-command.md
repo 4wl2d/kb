@@ -16,7 +16,8 @@ the same way in every repository, on Windows, Linux and macOS.
 * `kb` is one native binary, installed once per user. It is both the engine and the engine
   selector. On every invocation it finds the KB checkout (`--root`, `KB_ROOT`, else the
   nearest directory from the current directory, then from `--host`, upwards that has
-  `core/release.toml` or mounts a checkout at `.kb`), computes the checkout's engine
+  `core/release.toml` or mounts a checkout at `.kb`, but not beyond the top of a linked work
+  tree that lies inside another checkout), computes the checkout's engine
   fingerprint (the definition of ADR 0006, with CRLF hashed as LF and `core/cli/build.rs` as
   an input when it exists) and:
   * runs the command in-process when it was built from exactly those engine sources (every
@@ -36,7 +37,8 @@ the same way in every repository, on Windows, Linux and macOS.
   engine in the checkout that could differ from the one that runs.
 * `kb engine bootstrap|install|package|info|fingerprint` replace the `--kbw-*` flags.
   `bootstrap` builds from source with the pinned toolchain (`cargo build --release --locked
-  -p kb`) and activates by rename; `install` verifies a release archive (digest from
+  -p kb`; through `rustup run` where another `rustc` comes first on PATH, never installing a
+  toolchain) and activates by rename; `install` verifies a release archive (digest from
   `SHA256SUMS` of the checkout's release, or an explicit `--sha256`), its entries, its
   `BUILD-INFO` (engine version, target, fingerprint) and a smoke run before activation.
   Runtimes are content-addressed, so one store serves every checkout on the machine.

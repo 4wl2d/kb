@@ -3,11 +3,15 @@
 //! `--root <dir>`, else `$KB_ROOT`, else the nearest directory from the current directory
 //! upwards (then from `--host <dir>` upwards) that either is a KB checkout (has
 //! `core/release.toml`) or mounts one at `.kb` (has `.kb/core/release.toml`, the
-//! conventional submodule path).
+//! conventional submodule path). A linked work tree that lies inside another checkout ends
+//! the search: it is a checkout of its own, whose `.kb` may be at another revision or not
+//! be there at all, so the KB of the enclosing checkout is never used for it silently.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::error::{ErrorCode, KbError};
+use crate::git::local::{self, Found};
 use crate::versions::MANIFEST_PATH;
 
 /// Conventional host-relative path of a mounted KB checkout.
@@ -76,27 +80,85 @@ pub fn find(
         });
     }
     let host = start.map(|s| absolutize(cwd, s));
-    nearest(cwd).or_else(|| host.as_deref().and_then(nearest))
+    [Some(cwd), host.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|start| nearest(start).ok().flatten())
 }
 
-/// The nearest directory at or above `start` that is a KB checkout or mounts one at `.kb`.
-fn nearest(start: &Path) -> Option<Root> {
-    for dir in start.ancestors() {
-        if dir.join(MANIFEST_PATH).is_file() {
-            return Some(Root {
-                dir: dir.to_path_buf(),
-                source: RootSource::Checkout,
-            });
-        }
-        let mounted = dir.join(MOUNT);
-        if mounted.join(MANIFEST_PATH).is_file() {
-            return Some(Root {
-                dir: mounted,
-                source: RootSource::Mount,
-            });
-        }
+/// The error for an invocation without a KB checkout ([`find`] returned `None`).
+pub fn not_found(cwd: &Path, start: Option<&Path>) -> KbError {
+    let host = start.map(|s| absolutize(cwd, s));
+    let outside = [Some(cwd), host.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|start| nearest(start).err());
+    if let Some(o) = outside {
+        return KbError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "the linked work tree {} has no KB checkout of its own; the one of the enclosing checkout, {}, is not used for it",
+                o.work_tree.display(),
+                o.enclosing.display()
+            ),
+        )
+        .with_hint(format!(
+            "mount the KB in the work tree as well (a submodule: `git -C {} submodule update --init -- {MOUNT}`), or name a KB checkout with --root <dir> or KB_ROOT",
+            o.work_tree.display()
+        ));
     }
-    None
+    KbError::new(
+        ErrorCode::ConfigInvalid,
+        format!(
+            "no KB checkout here: neither {} nor a directory above it has {MANIFEST_PATH} or {MOUNT}/{MANIFEST_PATH}",
+            cwd.display()
+        ),
+    )
+    .with_hint("run kb inside a KB checkout or a host repository that mounts one at .kb, or pass --root <dir>")
+}
+
+/// A KB checkout above the linked work tree the search started in.
+#[derive(Debug)]
+struct Outside {
+    work_tree: PathBuf,
+    enclosing: PathBuf,
+}
+
+/// The nearest directory at or above `start` that is a KB checkout or mounts one at `.kb`,
+/// but not beyond a linked work tree nested in another checkout.
+fn nearest(start: &Path) -> Result<Option<Root>, Outside> {
+    for dir in start.ancestors() {
+        let (root, source) = if dir.join(MANIFEST_PATH).is_file() {
+            (dir.to_path_buf(), RootSource::Checkout)
+        } else if dir.join(MOUNT).join(MANIFEST_PATH).is_file() {
+            (dir.join(MOUNT), RootSource::Mount)
+        } else {
+            continue;
+        };
+        if dir != start
+            && let Some(work_tree) = nested_work_tree(start)
+            && crate::util::canonicalize(dir)
+                .is_ok_and(|d| d != work_tree && work_tree.starts_with(d))
+        {
+            return Err(Outside {
+                work_tree,
+                enclosing: root,
+            });
+        }
+        return Ok(Some(Root { dir: root, source }));
+    }
+    Ok(None)
+}
+
+/// The top of the linked work tree (`git worktree add`) that holds `start`, when it lies
+/// inside another work tree. `None` also when that takes a Git process to tell.
+fn nested_work_tree(start: &Path) -> Option<PathBuf> {
+    let Found::WorkTree(tree) = local::discover(start) else {
+        return None;
+    };
+    (tree.git_dir != tree.common_dir
+        && matches!(local::discover(tree.top.parent()?), Found::WorkTree(_)))
+    .then_some(tree.top)
 }
 
 pub fn absolutize(cwd: &Path, p: &Path) -> PathBuf {

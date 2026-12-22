@@ -576,8 +576,15 @@ invocation first selects the engine that reads the checkout:
 
 * **Checkout.** `--root <dir>`, else `KB_ROOT`, else the nearest directory from the current
   directory upwards (then from `--host` upwards) that has `core/release.toml` or mounts a
-  checkout at `.kb` (`.kb/core/release.toml`). `kb engine ...`, `kb self ...`, top-level
-  `--help`/`--version` and invocations outside any checkout run in the started binary.
+  checkout at `.kb` (`.kb/core/release.toml`). A linked Git work tree (`git worktree add`)
+  that lies inside another checkout ends the search at its top: it is a checkout of its own
+  that may need another KB revision, so the KB of the enclosing checkout is not used for it
+  silently. The error (`CONFIG_INVALID`) names that KB; `--root`, `KB_ROOT` and `--host`
+  still select it. Submodules and clones inside a host keep finding the host's KB. kb reads
+  this from the repository's files and searches on as before where that is not conclusive
+  (an unusual repository configuration; always on Windows). `kb engine ...`, `kb self ...`,
+  top-level `--help`/`--version` and invocations outside any checkout run in the started
+  binary.
 * **Fingerprint.** SHA-256 over the byte-sorted lines `<sha256>  <path>\n` of the engine
   build inputs: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `core/release.toml`,
   `core/cli/Cargo.toml`, `core/cli/build.rs` (when present) and the regular files under
@@ -622,9 +629,11 @@ invocation first selects the engine that reads the checkout:
 Runtimes are created only by explicit actions, always handled by the started `kb`:
 
 * `kb engine bootstrap` builds from source (`cargo build --release --locked -p kb` in the
-  checkout, pinned toolchain checked through `rustc -vV` in the checkout, `SDKROOT` set on
-  macOS) into `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value
-  is resolved against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
+  checkout, pinned toolchain checked through `rustc -vV` in the checkout; when the `rustc`
+  on PATH is another release but rustup has the pinned one installed, both run through
+  `rustup run <release>`, and no toolchain is ever installed; `SDKROOT` set on macOS) into
+  `KB_CARGO_TARGET_DIR` (default `<root>/.cache/cargo-target`; a relative value is resolved
+  against the current directory). It sets `KBW_BUILD_FINGERPRINT` for kbw-era
   sources, fails (`BOOTSTRAP_FAILED`) if the inputs changed during the build, smoke-runs
   `kb --root <empty dir> --json version` (it must report this `engine_version` and
   fingerprint), writes `BUILD-INFO` and activates by rename.
