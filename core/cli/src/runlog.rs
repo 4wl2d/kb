@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory of the logs below the cache directory.
 pub const DIR: &str = "runs";
-/// Logs that stay after a new one is created, itself included.
+/// Logs that stay after a new one is created, itself included, and besides those of kb
+/// processes that still run.
 const KEEP: usize = 30;
 /// Bytes one log may take.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -68,7 +69,8 @@ impl RunLog {
         self.partial[stream].extend_from_slice(&bytes[whole..]);
     }
 
-    /// Write the unfinished last lines of both streams.
+    /// Write the unfinished last lines of both streams. A log that somebody deleted in the
+    /// meantime is a problem and no longer has a path.
     pub fn finish(&mut self) {
         for stream in 0..2 {
             let mut rest = std::mem::take(&mut self.partial[stream]);
@@ -76,6 +78,11 @@ impl RunLog {
                 rest.push(b'\n');
                 self.append(&rest);
             }
+        }
+        if self.path.as_ref().is_some_and(|path| !path.exists()) {
+            self.path = None;
+            self.problem =
+                Some("the full output is not saved: its log was deleted meanwhile".into());
         }
     }
 
@@ -156,8 +163,9 @@ fn create(dir: &Path, name: &str) -> std::io::Result<(File, PathBuf)> {
     }
 }
 
-/// Make room for a new log. The logs written to last stay, so that a long command keeps its
-/// log while many short ones come and go.
+/// Make room for a new log: remove those written to longest ago, but none of a kb process
+/// that still runs. A command can be silent for long, and the answer that names the log is
+/// printed last.
 fn remove_old(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -169,8 +177,16 @@ fn remove_old(dir: &Path) {
         .collect();
     logs.sort();
     for (_, path) in logs.iter().take((logs.len() + 1).saturating_sub(KEEP)) {
-        let _ = fs::remove_file(path);
+        if !writer(path).is_some_and(crate::process::is_running) {
+            let _ = fs::remove_file(path);
+        }
     }
+}
+
+/// The id of the kb process that wrote the log, from the name [`create`] gave it.
+fn writer(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    name.split('-').nth(1)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -202,20 +218,58 @@ mod tests {
         }
     }
 
+    fn logs(cache: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(cache.join(DIR)).unwrap();
+        let mut paths: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        paths
+    }
+
     #[test]
-    fn only_the_newest_logs_stay_and_names_are_unique() {
+    fn only_the_newest_logs_of_ended_processes_stay() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join(DIR);
+        create_private_dir(&dir).unwrap();
+        // No process has this id.
+        let ended = |i: usize| dir.join(format!("{i:013}-{}-0-build.log", u32::MAX));
+        for i in 0..KEEP + 5 {
+            fs::write(ended(i), "").unwrap();
+        }
+        let mut log = RunLog::new(cache.path(), "build");
+        log.write(0, b"line\n");
+        let left = logs(cache.path());
+        assert_eq!(left.len(), KEEP);
+        assert!(!left.contains(&ended(5)) && left.contains(&ended(6)));
+        assert!(left.contains(&log.path().unwrap().to_path_buf()));
+    }
+
+    #[test]
+    fn a_running_process_keeps_all_its_logs_under_names_of_their_own() {
         let cache = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         for i in 0..KEEP + 5 {
             let mut log = RunLog::new(cache.path(), "build");
             log.write(0, format!("{i}\n").as_bytes());
+            log.finish();
             paths.push(log.path().unwrap().to_path_buf());
         }
         paths.sort();
+        assert_eq!(paths, logs(cache.path()));
         paths.dedup();
         assert_eq!(paths.len(), KEEP + 5);
-        let left = fs::read_dir(cache.path().join(DIR)).unwrap().count();
-        assert_eq!(left, KEEP);
+    }
+
+    // On Windows an open file may keep its name until it is closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_was_deleted_has_no_path() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut log = RunLog::new(cache.path(), "build");
+        log.write(0, b"line\n");
+        fs::remove_file(log.path().unwrap()).unwrap();
+        log.finish();
+        assert_eq!(log.path(), None);
+        assert!(log.problem().unwrap().contains("deleted meanwhile"));
     }
 
     #[test]

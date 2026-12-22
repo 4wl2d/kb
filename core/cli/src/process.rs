@@ -295,6 +295,11 @@ impl Stream {
         self.lines
     }
 
+    /// Whether all of the output was kept.
+    pub fn is_whole(&self) -> bool {
+        !self.dropped
+    }
+
     /// The output: all of it, or its beginning and its end when a part was not kept.
     pub fn kept(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         let tail = self.tail.iter().copied();
@@ -327,9 +332,9 @@ fn lock(recording: &Mutex<Recording>) -> MutexGuard<'_, Recording> {
 ///
 /// The command owns its process group, so on Unix kb passes `SIGTERM`, `SIGINT` and
 /// `SIGHUP` on to it, and ends it when the process that started kb disappears (a harness
-/// may kill the shell above kb, which no signal reports). Under `nohup`, which ignores
-/// `SIGHUP`, or as a background job (`&`) of a script, for which shells ignore `SIGINT`, the
-/// command outlives that process.
+/// may kill the shell above kb, which no signal reports; see [`remember_caller`]). Under
+/// `nohup`, which ignores `SIGHUP`, or as a background job (`&`) of a script, for which
+/// shells ignore `SIGINT`, the command outlives that process.
 pub fn record(command: &mut Command, limits: RecordLimits, log: RunLog) -> Result<Recorded> {
     command
         .stdin(Stdio::null())
@@ -341,6 +346,16 @@ pub fn record(command: &mut Command, limits: RecordLimits, log: RunLog) -> Resul
         command.process_group(0);
     }
     let interrupts = interrupts::Watch::start();
+    if let Some(signal) = interrupts.signal().or_else(|| interrupts.orphaned()) {
+        // Nobody waits for the command any more: it does not start.
+        return Ok(Recorded {
+            end: End::Interrupted(signal),
+            stdout: Stream::default(),
+            stderr: Stream::default(),
+            log,
+            held: false,
+        });
+    }
     let mut child = spawn_retrying(command)?;
     let started = Instant::now();
     let recording = Arc::new(Mutex::new(Recording {
@@ -393,6 +408,39 @@ pub fn record(command: &mut Command, limits: RecordLimits, log: RunLog) -> Resul
         log,
         held,
     })
+}
+
+/// Remember the process that started kb. Called first thing, so that [`record`] also
+/// notices a caller that disappeared while kb was still preparing the command.
+pub fn remember_caller() {
+    interrupts::caller();
+}
+
+/// Whether a process with this id exists.
+pub fn is_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only asks whether the process exists; ids below 1 name groups.
+        let found = |pid| unsafe { libc::kill(pid, 0) } == 0;
+        // The process of another user exists as well.
+        let foreign = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        i32::try_from(pid).is_ok_and(|pid| pid > 0 && (found(pid) || foreign()))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: a null handle reports failure; any other one is ours to close.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            !process.is_null() && {
+                CloseHandle(process);
+                true
+            }
+        }
+    }
 }
 
 fn read_stream(
@@ -518,6 +566,7 @@ fn has_exited(pid: i32) -> bool {
 /// Requests to stop that reach kb while a recorded command runs.
 #[cfg(unix)]
 mod interrupts {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     pub const TERMINATE: i32 = libc::SIGTERM;
@@ -529,10 +578,22 @@ mod interrupts {
         PENDING.store(signal, Ordering::SeqCst);
     }
 
+    /// The process that started kb, as of the first call.
+    pub fn caller() -> libc::pid_t {
+        static CALLER: OnceLock<libc::pid_t> = OnceLock::new();
+        *CALLER.get_or_init(parent)
+    }
+
+    fn parent() -> libc::pid_t {
+        // SAFETY: getppid has no preconditions.
+        unsafe { libc::getppid() }
+    }
+
     /// Handlers for the time of one command; the previous ones return when it is dropped.
     pub struct Watch {
         previous: Vec<(libc::c_int, libc::sigaction)>,
-        parent: Option<libc::pid_t>,
+        /// Set when the command must not outlive this process.
+        caller: Option<libc::pid_t>,
     }
 
     impl Watch {
@@ -559,9 +620,8 @@ mod interrupts {
                     }
                 }
             }
-            // SAFETY: getppid has no preconditions.
-            let parent = (!detached).then(|| unsafe { libc::getppid() });
-            Watch { previous, parent }
+            let caller = (!detached).then(caller);
+            Watch { previous, caller }
         }
 
         /// A signal that arrived since the last call.
@@ -571,9 +631,8 @@ mod interrupts {
 
         /// `SIGHUP` once the process that started kb is gone.
         pub fn orphaned(&self) -> Option<i32> {
-            // SAFETY: getppid has no preconditions.
-            self.parent
-                .is_some_and(|parent| unsafe { libc::getppid() } != parent)
+            self.caller
+                .is_some_and(|caller| caller != parent())
                 .then_some(libc::SIGHUP)
         }
     }
@@ -601,6 +660,8 @@ mod interrupts {
 #[cfg(not(unix))]
 mod interrupts {
     pub const TERMINATE: i32 = 15;
+
+    pub fn caller() {}
 
     pub struct Watch;
 
