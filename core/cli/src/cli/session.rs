@@ -69,7 +69,7 @@ impl Session {
             offline: opts.offline,
             include_proposals: opts.include_proposals,
         };
-        let snap = snapshot::resolve(&ctx.env, &loc, host.as_ref(), &req)?;
+        let mut snap = snapshot::resolve(&ctx.env, &loc, host.as_ref(), &req)?;
         ctx.env.progress(format!(
             "snapshot {} (key {})",
             snap.info.label(),
@@ -86,6 +86,16 @@ impl Session {
             &loc,
             snap.overlay.as_ref(),
         )?;
+        // The index is a cache: without a stored digest the snapshot is listed.
+        let key = &snap.info.key;
+        snap.info.content_digest = match index.content_digest(key).ok().flatten() {
+            Some(digest) => Some(digest),
+            None => {
+                let digest = snap.content_digest(&loc)?;
+                let _ = index.store_content_digest(key, &digest);
+                Some(digest)
+            }
+        };
         let mut session = Session {
             loc,
             host,

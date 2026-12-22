@@ -61,7 +61,8 @@ pub(super) fn run_with_context_format(
                     offline: ctx.global.offline,
                     include_proposals: false,
                 };
-                let snap = snapshot::resolve(&ctx.env, &loc, host.as_ref(), &req)?;
+                let mut snap = snapshot::resolve(&ctx.env, &loc, host.as_ref(), &req)?;
+                snap.info.content_digest = Some(snap.content_digest(&loc)?);
                 ctx.env
                     .progress(format!("validate: snapshot {}", snap.info.label()));
                 (snap.source, Some(snap.info))

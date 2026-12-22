@@ -449,7 +449,11 @@ token-estimate ceiling, not a delivery receipt; required ids are never dropped t
   `GIT_TERMINAL_PROMPT=0`, `protocol.allow=never` plus the configured allowed protocols,
   `--no-tags --no-recurse-submodules --no-write-fetch-head`. Fetches into one mirror run one
   at a time across processes (advisory lock `kb-fetch.lock` in the mirror). Failure →
-  `FRESHNESS_UNVERIFIED`.
+  `FRESHNESS_UNVERIFIED`. The tip is always read from the ref the fetch wrote, never
+  inferred from an object the mirror already has. A warm call costs three processes in the
+  mirror (fetch, tip, manifest and profile config); whether Git can use the mirror at all is
+  checked only after one of its commands failed, and the content digest of a snapshot is
+  stored with it in the index.
   No TTL, no automatic offline fallback. `--offline` uses the last fetched approved revision
   (mirror), else (for `refs/heads/*` approved refs) the KB checkout's remote-tracking ref,
   and reports `freshness = unverified`.

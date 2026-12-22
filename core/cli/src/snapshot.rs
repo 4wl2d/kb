@@ -97,7 +97,7 @@ pub fn resolve(
     let kb = kb_git(env);
     let src = ApprovedSource::configured(env, kb.as_ref(), &local_cfg)?;
     let mirror = src.mirror(env)?;
-    let state = refresh(env, kb.as_ref(), &src, mirror.as_ref(), req.offline)?;
+    let state = refresh(env, kb.as_ref(), &src, mirror.as_ref(), req.offline, false)?;
     let tip = state.tip.as_deref();
     let pin = host
         .and_then(|h| h.pin.as_ref())
@@ -140,12 +140,15 @@ pub fn resolve(
             })?;
             let keep_as = format!("refs/kb/selected/{rev}");
             let remote = (!req.offline).then(|| src.remote_fetch()).flatten();
-            if !m.ensure_commit(
-                &rev,
-                &keep_as,
-                kb.as_ref().map(|_| env.kb_root.as_path()),
-                remote.as_ref(),
-            )? {
+            // The tip was just resolved to a commit in the mirror.
+            if tip != Some(rev.as_str())
+                && !m.ensure_commit(
+                    &rev,
+                    &keep_as,
+                    kb.as_ref().map(|_| env.kb_root.as_path()),
+                    remote.as_ref(),
+                )?
+            {
                 return Err(KbError::new(
                     ErrorCode::SnapshotNotFound,
                     format!("KB revision {rev} is not available locally or on the remote"),
@@ -194,20 +197,6 @@ pub fn resolve(
         .field(PARSER_VERSION.to_string())
         .field(overlay.as_ref().map(|o| o.digest.as_str()).unwrap_or(""));
 
-    let mut prefixes = loc.content_prefixes(&config);
-    prefixes.push(MANIFEST_PATH.to_string());
-    let (mut entries, mut issues) = source.list(&prefixes)?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    issues.sort_by(|a, b| (&a.path, a.code).cmp(&(&b.path, b.code)));
-    let mut digest = FieldHasher::new();
-    digest.field("kb-snapshot-content/1");
-    for entry in entries {
-        digest.field(entry.path).field(entry.content_id);
-    }
-    for issue in issues {
-        digest.field("issue").field(issue.path).field(issue.code);
-    }
-    digest.field(overlay.as_ref().map(|o| o.digest.as_str()).unwrap_or(""));
     let info = SnapshotInfo {
         profile: loc.profile.as_str().to_string(),
         remote: src.remote.clone(),
@@ -222,7 +211,7 @@ pub fn resolve(
         overlay: overlay.as_ref().map(Overlay::info),
         engine_version: ENGINE_VERSION.to_string(),
         key: h.finish_hex(),
-        content_digest: Some(digest.finish_hex()),
+        content_digest: None,
     };
     Ok(ResolvedSnapshot {
         info,
@@ -230,6 +219,28 @@ pub fn resolve(
         config,
         overlay,
     })
+}
+
+impl ResolvedSnapshot {
+    /// Digest of the files the snapshot consists of (`info.content_digest`). The key names
+    /// the same content, so a digest stored for the key spares listing the tree again.
+    pub fn content_digest(&self, loc: &ProfileLocation) -> Result<String> {
+        let mut prefixes = loc.content_prefixes(&self.config);
+        prefixes.push(MANIFEST_PATH.to_string());
+        let (mut entries, mut issues) = self.source.list(&prefixes)?;
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        issues.sort_by(|a, b| (&a.path, a.code).cmp(&(&b.path, b.code)));
+        let mut digest = FieldHasher::new();
+        digest.field("kb-snapshot-content/1");
+        for entry in entries {
+            digest.field(entry.path).field(entry.content_id);
+        }
+        for issue in issues {
+            digest.field("issue").field(issue.path).field(issue.code);
+        }
+        digest.field(self.overlay.as_ref().map_or("", |o| o.digest.as_str()));
+        Ok(digest.finish_hex())
+    }
 }
 
 /// The KB checkout's own Git repository, when `env.kb_root` is a Git work-tree top level
@@ -310,7 +321,7 @@ impl ApprovedSource {
 struct ApprovedState {
     freshness: Freshness,
     tip: Option<String>,
-    /// Tip the mirror held before this call.
+    /// Tip the mirror held before this call (read only when asked for, or offline).
     previous: Option<String>,
 }
 
@@ -322,10 +333,11 @@ fn refresh(
     src: &ApprovedSource,
     mirror: Option<&Mirror>,
     offline: bool,
+    want_previous: bool,
 ) -> Result<ApprovedState> {
     let previous = match mirror {
-        Some(m) => m.approved_tip()?,
-        None => None,
+        Some(m) if offline || want_previous => m.approved_tip()?,
+        _ => None,
     };
     if !offline {
         let (Some(m), Some(url)) = (mirror, src.url.as_deref()) else {
@@ -368,6 +380,10 @@ fn refresh(
             tip: previous.clone(),
             previous,
         });
+    }
+    if let Some(m) = mirror {
+        // No tip: nothing was fetched yet, or Git cannot use the mirror.
+        m.replace_unusable()?;
     }
     let mut tip = None;
     if let (Some(kb), Some(m), Some(branch)) =
@@ -731,7 +747,7 @@ pub fn sync_with(
     let before = kb.as_ref().map(CheckoutState::capture).transpose()?;
     let src = ApprovedSource::configured(env, kb.as_ref(), &local_cfg)?;
     let mirror = src.mirror(env)?;
-    let state = refresh(env, kb.as_ref(), &src, mirror.as_ref(), offline)?;
+    let state = refresh(env, kb.as_ref(), &src, mirror.as_ref(), offline, true)?;
     let tip = state.tip.as_deref();
     let remote = (!offline).then(|| src.remote_fetch()).flatten();
     let local_root = kb.as_ref().map(|_| env.kb_root.as_path());
