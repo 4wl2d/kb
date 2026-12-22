@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub const TOOLS_SCHEMA: u32 = 1;
 /// File name inside the profile directory.
 pub const TOOLS_FILE: &str = "tools.toml";
-pub const MAX_TOOLS: usize = 64;
+pub const MAX_TOOLS: usize = 512;
 pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
 /// Placeholders an `exec` argument may contain. `{args}` and `{globs}` must be whole
 /// arguments (they expand to several); the others are substituted inside an argument, and
@@ -853,6 +853,25 @@ undeclared = ["x"]
             parse_tools("schema = 1\n[[tool]]\nid = \"x\"\nadapter = \"exec\"\nprogram = \"x\"\n")
                 .unwrap_err();
         assert!(missing[0].contains("needs `capabilities`"), "{missing:?}");
+    }
+
+    #[test]
+    fn a_registry_holds_a_large_projects_tools_and_no_more() {
+        let registry = |count: usize| {
+            let tools: String = (0..count)
+                .map(|n| {
+                    format!(
+                        "[[tool]]\nid = \"t{n}\"\nadapter = \"exec\"\nprogram = \"t\"\ncapabilities = [\"c{n}\"]\n"
+                    )
+                })
+                .collect();
+            parse_tools(&format!("schema = 1\n{tools}"))
+        };
+        assert_eq!(registry(512).unwrap().custom_capabilities().len(), 512);
+        assert_eq!(
+            registry(513).unwrap_err(),
+            ["at most 512 tools may be declared"]
+        );
     }
 
     #[test]

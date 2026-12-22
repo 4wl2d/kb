@@ -355,7 +355,7 @@ Capabilities per adapter: `codegraph` and `code-provider` answer `sym`, `callers
 `exec` answers what it declares; `command` is a check. `routes` maps any request — built in
 or a project capability — to an ordered list of tools that can answer it. A request
 without a route uses every declared tool that can answer it, structural adapters first,
-then declaration order. Without `tools.toml` the defaults are `codegraph`, `rg` and
+then declaration order. A registry holds at most 512 tools. Without `tools.toml` the defaults are `codegraph`, `rg` and
 `git-grep` with the routes above. `kb validate` and `kb validate --templates` report an
 invalid registry as `TOOLS_INVALID`.
 

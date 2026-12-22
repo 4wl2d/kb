@@ -732,7 +732,7 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   (`sym`, `callers`, `impact`, `find` or a project capability an `exec` tool declares) to an
   ordered list of tools that answer it. Unknown fields,
   unknown tools in routes, unsupported capabilities and duplicate ids are errors
-  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). Absent file: defaults
+  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). At most 512 tools. Absent file: defaults
   `codegraph` → `rg` → `git-grep`.
 * **Code root**: the detected host repository, else the KB checkout. Answer paths are
   relative to it; its registry repo id (from `.kb.toml` or remotes) qualifies globs.
