@@ -327,8 +327,9 @@ fn lock(recording: &Mutex<Recording>) -> MutexGuard<'_, Recording> {
 ///
 /// The command owns its process group, so on Unix kb passes `SIGTERM`, `SIGINT` and
 /// `SIGHUP` on to it, and ends it when the process that started kb disappears (a harness
-/// may kill the shell above kb, which no signal reports). Under `nohup`, or whatever else
-/// ignores `SIGHUP`, the command outlives that process.
+/// may kill the shell above kb, which no signal reports). Under `nohup`, which ignores
+/// `SIGHUP`, or as a background job (`&`) of a script, for which shells ignore `SIGINT`, the
+/// command outlives that process.
 pub fn record(command: &mut Command, limits: RecordLimits, log: RunLog) -> Result<Recorded> {
     command
         .stdin(Stdio::null())
@@ -537,7 +538,7 @@ mod interrupts {
     impl Watch {
         pub fn start() -> Watch {
             let mut previous = Vec::new();
-            let mut hangup_ignored = false;
+            let mut detached = false;
             for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
                 // SAFETY: zeroed sigaction structs are valid, and `note` has the signature
                 // of a handler and only stores an atomic.
@@ -546,7 +547,7 @@ mod interrupts {
                     libc::sigaction(signal, std::ptr::null(), &raw mut old);
                     // Ignored for kb, by nohup or a background shell: ignored for the command.
                     if old.sa_sigaction == libc::SIG_IGN {
-                        hangup_ignored |= signal == libc::SIGHUP;
+                        detached |= signal != libc::SIGTERM;
                         continue;
                     }
                     let mut new: libc::sigaction = std::mem::zeroed();
@@ -559,7 +560,7 @@ mod interrupts {
                 }
             }
             // SAFETY: getppid has no preconditions.
-            let parent = (!hangup_ignored).then(|| unsafe { libc::getppid() });
+            let parent = (!detached).then(|| unsafe { libc::getppid() });
             Watch { previous, parent }
         }
 

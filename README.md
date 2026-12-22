@@ -337,7 +337,7 @@ are dry-runs unless given `--apply`.
 | `find` | Repository text search through route `find` (`--regex`, `--glob`), at most 20 matches per file; hidden files are searched, ignored files and `.git` are not | `kb find "refresh token"` |
 | `check` | Configured check commands for changed files, validation of changed knowledge, and with `--base` the declared probes; `--plan` runs nothing | `kb check --base origin/main` |
 | `run` | A project capability: any command-line tool connected as an `exec` entry of `tools.toml`, routed and answered like the built-in requests | `kb run affected-tests src/a.kt` |
-| `tools` | Routes, connected tools, versions, availability and the CodeGraph index state | `kb tools` |
+| `tools` | Routes, connected tools, versions, availability and whether the checkout has a CodeGraph index; `--brief` lists every project capability on a few lines | `kb tools --brief` |
 | `init` | Create schema-2 project/domain scaffolding, GitHub/GitLab KB CI and review templates, or the synthetic example; preserve existing files | `kb init --name "<Product>" --namespace <ns> --apply` |
 | `doctor` | Check environment, configuration, runtime, approved source, host binding and pin, engine compatibility of the approved tip and the pin, index, tool registry and routes, CodeGraph index, skill, bundle, engine divergence (`--online` also fetches; not with `--offline`) | `kb doctor --online` |
 | `validate` | Records, links, policies, registries and routing fixtures (`--strict`, `--base <rev>`, `--no-routing`, `--templates`) | `kb validate --base origin/main` |

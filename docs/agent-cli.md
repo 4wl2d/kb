@@ -36,7 +36,7 @@ describes.
 | `kb find "<text>" [PATH]... [--regex] [-i] [--glob GLOB]... [--context N]` | matching lines; a few matches come with the lines around them; a miss names the files it covered, a declaration-shaped miss is answered for the name, and a name or phrase of two or three words that no line reads is answered with the lines that hold its words. For a bare identifier the lines that declare it come first, then its uses, imports, and data files, rotating through the files within each group | route `find` |
 | `kb check [FILE...] [--base REV] [--plan]` | the result of the checks for the changed files | registry command tools, knowledge validation, declared probes |
 | `kb run [--detail] <capability> [ARG...]` | a project capability: any tool connected as an `exec` entry | route `<capability>` |
-| `kb tools` | the routes, the tools and whether each is available here | registry |
+| `kb tools [--brief]` | the routes, the tools and whether each is available here; `--brief` names every project capability in one word list | registry |
 | `kb doctor` | the environment, including `tools` and `code-index` | all |
 
 Common options: `--lines N` (minimum 5, default 30, values above 200 are capped with a
@@ -75,8 +75,9 @@ next: kb callers refresh · kb doc app/auth/Login.kt
 (Synthetic illustration; ids, revisions and counts depend on the corpus and the code.)
 
 * **Header**: the command, the subject and every source with its version and the state of
-  what it read: `index synced, complete` (the live index was brought up to date before the
-  query), `index as is, N file change(s) not indexed` (`sync = "never"`), `commit <sha12>`
+  what it read: `index synced, complete` (the live index is up to date with the work
+  tree), `index as is, N file change(s) not indexed` (`sync = "never"`, or a sync that
+  failed, which a note explains), `commit <sha12>`
   (commit-bound; uncommitted edits are not seen), `working tree, lexical` (a text match),
   or the knowledge revision with `verified`/`unverified` freshness and the completeness.
 * **Items** use `kind  path:line[-end]  name  detail  [confidence]  <source>`. Code
@@ -97,8 +98,9 @@ next: kb callers refresh · kb doc app/auth/Login.kt
 * **Full output**: `full output of <tool>: <path>` names the log of a project command
   whose output the answer does not hold completely, or that failed
   ([The output of project commands](#the-output-of-project-commands)).
-* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut.
-  The command keeps the highest-priority items that fit the bound. A total that is a lower
+* **Footer**: shown/total; `(truncated; --lines widens the bound)` when items were cut. The
+  total counts what the tool found, also when it returned only the first part of it. The
+  command keeps the highest-priority items that fit the bound. A total that is a lower
   bound is written `35+`, and JSON then has `"total_is_minimum": true`.
 
 Bounded answer text uses the effective `--lines` limit and at most 200 characters per
@@ -325,7 +327,7 @@ schema = 1
 id = "codegraph"
 adapter = "codegraph"
 program = "codegraph"        # bare name: PATH; {kb}/...: KB root; other relative paths: host root
-sync = "auto"                # codegraph only: incremental sync before every query (default)
+sync = "auto"                # codegraph only: sync before a query when something changed (default)
 
 [[tool]]
 id = "rg"
@@ -378,14 +380,14 @@ find = ["rg", "git-grep"]
 | `version_args` | `exec` | argv that prints the version for `kb tools` (default `["--version"]`; `[]` only checks that the program exists) |
 | `run`, `paths` | `command` | argv after `program` (`{files}` expands to the matched files) and the globs that trigger the check |
 | `description` | `command`, `exec` | one-line purpose shown by `kb tools`, `kb check` and `kb run` |
-| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider`), 900 (`command`) |
+| `timeout_seconds` | all | 1..3600 (`code-provider`: at most 600, the `kb.code.v1` limit); defaults 60 (lookups), 300 (`code-provider` and the sync of `codegraph`), 900 (`command`) |
 
 Capabilities per adapter: `codegraph` and `code-provider` answer `sym`, `callers`,
 `impact`; `ripgrep` answers `find`; `git-grep` answers all four (lexically for symbols);
 `exec` answers what it declares; `command` is a check. `routes` maps any request — built in
 or a project capability — to an ordered list of tools that can answer it. A request
 without a route uses every declared tool that can answer it, structural adapters first,
-then declaration order. Without `tools.toml` the defaults are `codegraph`, `rg` and
+then declaration order. A registry holds at most 512 tools. Without `tools.toml` the defaults are `codegraph`, `rg` and
 `git-grep` with the routes above. `kb validate` and `kb validate --templates` report an
 invalid registry as `TOOLS_INVALID`.
 
@@ -512,8 +514,8 @@ Running a build or a test suite again only to read its output is expensive, so `
   `SIGHUP` sent to kb are passed on to that group; after three seconds what is left of it is
   killed, and kb exits with 128 plus the signal number. The deadline ends a command in the
   same way. When the process that started kb disappears, the command is ended too, so that
-  no build keeps running for a caller that is gone; start kb with `nohup` when it is meant
-  to go on.
+  no build keeps running for a caller that is gone; start kb with `nohup`, or in the
+  background of a script (`&`), when it is meant to go on.
 
 ### Connecting a new tool
 
@@ -545,14 +547,44 @@ not the receiver; several declarations on one line are each seen; a name after `
 such as `val x: Name` is a use and appears under `callers`.
 
 The codegraph adapter queries the host's own `.codegraph/` index. With `sync = "auto"` it
-runs `codegraph sync <root>` before each query, so answers describe the current work tree.
+runs `codegraph sync <root>` before a query, so answers describe the current work tree, and
+leaves the sync out only when nothing it would look at changed since the last complete one.
+kb decides that from the commit, `git status` with the metadata of every file it lists,
+`codegraph.json`, `.git/info/exclude`, the program and the index database; the record of
+the last sync is in the KB's cache. Where that says too little (no Git work tree, an
+embedded repository, a changed submodule, files marked assume-unchanged or skip-worktree, a
+`codegraph.json` with `include`), every lookup syncs. Git itself does not see a changed
+target of a link that leaves the work tree: run `codegraph sync <root>` after such a change.
+
+Parallel lookups in one checkout share a sync. While another process holds the index, kb
+asks again for up to 20 seconds. A sync has 300 seconds unless the tool sets
+`timeout_seconds`. When it fails and the index still reports nothing left to index, the
+answer comes from the index as it is, with a note; otherwise the next tool answers.
+
 kb never creates a tool index: create it once per checkout with
 `codegraph init --yes <host root>` (keep `.codegraph/` out of Git, for example in
-`.git/info/exclude`). `kb tools` and `kb doctor` report a missing or incomplete index.
+`.git/info/exclude`). When the registry has an `exec` capability that runs the same program
+with `init`, `sync` or `index` as its first argument, messages name that capability
+(`kb run <capability>`) instead. Only an index of exactly this code root counts: the tool
+would also answer from the index of a parent directory or of the main checkout of a nested
+work tree, which describes other files.
+
+`kb tools` starts no CodeGraph process: it says `index present` or `no index` from the
+database file, and a route names the tool that will answer
+(`git-grep (route: codegraph → git-grep; codegraph: no index)`). `kb doctor` checks the
+state of the index (`code-index`).
+
+`kb tools --brief` is the view for choosing a capability: the routes, all project
+capabilities as one list of words under `kb run <capability> -- <args>` (with a line of
+their own only for those whose description mentions `registered`, `lease` or `SimLock`) and
+the tools that are not available, with the reason. `--lines` does not apply to it, and with
+`--json` it returns the usual answer with every row.
+
 kb starts every tool with telemetry, update checks and daemons disabled
 (`CODEGRAPH_TELEMETRY=0`, `CODEGRAPH_NO_UPDATE_CHECK=1`, `CODEGRAPH_NO_DAEMON=1`,
-`DO_NOT_TRACK=1`) and under a deadline. A lookup that prints more than 16 MiB on stdout or
-1 MiB on stderr fails; the commands of `kb run` and `kb check` may print any amount.
+`DO_NOT_TRACK=1`) and under a deadline. A lookup that prints more than 16 MiB on stdout
+(`codegraph impact`: 128 MiB) or 1 MiB on stderr fails; the commands of `kb run` and
+`kb check` may print any amount.
 
 The `code-provider` adapter is commit-bound: it materializes the host `HEAD` commit into a
 temporary checkout and indexes it afresh (ADR 0011), which is slower and never sees

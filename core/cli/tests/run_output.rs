@@ -971,21 +971,22 @@ wait
         wait_for("the command to end", || is_gone(pid));
         assert!(w.kb.join("fake/cleaned").exists());
 
-        // nohup: the command is meant to outlive the shell.
-        let w = World::new(&[tool("job", "exec", "")]);
-        w.script("job", TIDY);
-        let line = "trap '' HUP; \"$@\"; true";
-        let mut args = vec!["-c", line, "sh", kb.to_str().unwrap()];
-        args.extend(w.args(&["run", "job"]));
-        let mut shell = w.command(Path::new("/bin/sh"), &args).spawn().unwrap();
-        let pid = pid_of(&w);
-        signal(&shell, libc::SIGKILL);
-        shell.wait().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!is_gone(pid));
-        // SAFETY: the synthetic command of this test, seen alive just now.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        wait_for("the command to end", || is_gone(pid));
+        // nohup, or a background job of a script: meant to outlive the shell.
+        for line in ["trap '' HUP; \"$@\"; true", "\"$@\" & wait"] {
+            let w = World::new(&[tool("job", "exec", "")]);
+            w.script("job", TIDY);
+            let mut args = vec!["-c", line, "sh", kb.to_str().unwrap()];
+            args.extend(w.args(&["run", "job"]));
+            let mut shell = w.command(Path::new("/bin/sh"), &args).spawn().unwrap();
+            let pid = pid_of(&w);
+            signal(&shell, libc::SIGKILL);
+            shell.wait().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!is_gone(pid), "{line}");
+            // SAFETY: the synthetic command of this test, seen alive just now.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            wait_for("the command to end", || is_gone(pid));
+        }
     }
 
     #[test]

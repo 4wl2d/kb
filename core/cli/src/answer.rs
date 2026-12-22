@@ -145,7 +145,8 @@ pub struct Answer {
     /// Source lines of the located code, when the command attaches them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<Excerpt>,
-    /// Items found before bounding; set it beforehand when `items` is already a selection.
+    /// Items found before bounding; set it beforehand when `items` is already a selection, or
+    /// the tool counted more than it returned.
     pub total: usize,
     pub truncated: bool,
     /// Name and path of the file with the full output of a command. The path differs from

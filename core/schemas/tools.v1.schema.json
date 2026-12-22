@@ -74,7 +74,7 @@
       "oneOf": [
         {
           "const": "auto",
-          "description": "Run the tool's incremental sync before every query.",
+          "description": "Run the tool's incremental sync before a query, unless nothing it would look at\nchanged since the last complete one.",
           "type": "string"
         },
         {
@@ -298,7 +298,7 @@
       "items": {
         "$ref": "#/$defs/ToolSpec"
       },
-      "maxItems": 64,
+      "maxItems": 512,
       "type": "array"
     }
   },

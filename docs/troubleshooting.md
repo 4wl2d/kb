@@ -228,7 +228,7 @@ is `INVALID_INPUT` (64) and fetches nothing.
 | `snapshot-engine` | `core/release.toml` of the approved tip and of the host pin, read from the mirror, against this engine | `fail`: the revision `--snapshot auto` selects needs another engine, so every reading command returns `UPDATE_REQUIRED` ([fix](#update_required)); `warn`: only the other revision does; `skip`: no tip or pin is known yet (`kb sync`) |
 | `index` | cache statistics and `PRAGMA quick_check` | `warn` after a rebuild or recovery; `fail`: `kb index --rebuild` |
 | `tools` | the tool registry (`<profile>/tools.toml` or the built-in defaults) and which tool would answer each routed request here | `fail`: the registry is invalid or nothing available answers a request; `warn`: symbol requests answer only lexically (git grep) or a check program is missing ([tools](#tool_unavailable-and-toolstoml)) |
-| `code-index` | the live CodeGraph index of the code root, when a routed `codegraph` tool is available | `warn`: no index (`codegraph init --yes <root>`) or an incomplete one (`codegraph index <root>`); `skip`: no routed codegraph tool is available |
+| `code-index` | the live CodeGraph index of the code root, when a routed `codegraph` tool is available | `warn`: no index for exactly this root (`codegraph init --yes <root>`) or an incomplete one (`codegraph index <root>`), or the project capability that runs that command (`kb run <capability>`); `skip`: no routed codegraph tool is available |
 | `skill`, `bundle` | installed skill protocol in the host; generated bundle drift | [DRIFT_DETECTED](#drift_detected); `bundle` is `skip` in a checkout without engine sources and `core/skills` |
 | `engine` | engine-owned paths against the recorded upstream base | [ENGINE_DIVERGED](#engine_diverged); `skip` in a checkout without engine sources |
 
@@ -360,8 +360,8 @@ at `HEAD`; `details.missing[]` lists them. Names are relative to the current dir
   A tool for which another exit code is a normal answer lists it in `ok_exit`.
 * **Exit 129, 130 or 143** without an answer: kb was told to stop (`SIGHUP`, `SIGINT`,
   `SIGTERM`), or the process that started it disappeared (129), and it ended the command.
-  stderr names the log of the output until then. Use `nohup` for a command that has to
-  outlive its shell.
+  stderr names the log of the output until then. Use `nohup` or `&` for a command that
+  has to outlive its shell.
 
 ## TOOL_UNAVAILABLE and tools.toml
 
@@ -375,7 +375,11 @@ at `HEAD`; `details.missing[]` lists them. Names are relative to the current dir
   unavailable tools gives the same error; `--tool <id>` limits the route to one tool.
 * **Not this error**: a tool that runs but does not find the symbol hands over to the next
   one, and when none finds it the command prints its best answer and exits 16 (`NOT_FOUND`).
-* **Fix**: run `kb tools` (each tool, its program, version and why it is unavailable) and
+* **`codegraph sync did not finish in N s`**: the index has more to catch up with than one
+  lookup may take. Run the command the message names once, or raise the tool's
+  `timeout_seconds`. `codegraph sync exited 1: ... could not acquire the file lock` means
+  another process kept the index busy for more than 20 seconds.
+* **Fix**: run `kb tools` (each tool, its version and why it is unavailable) and
   `kb doctor` (checks `tools` and `code-index`). Installing a tool or creating its index is
   the user's decision; kb never creates a tool index. For CodeGraph, create the index once
   per checkout with `codegraph init --yes <host root>` and keep `.codegraph/` out of Git
@@ -654,6 +658,7 @@ runtimes live in the per-user store, see [runtime and installation](#runtime-and
 | `index/<profile>.sqlite` (+ `-wal`, `-shm`, `.lock`, `.corrupt-*`) | derived index | rebuilt on the next read |
 | `runs/<time>-<pid>-<n>-<tool>.log` | the full, unredacted output of `kb run` and `kb check` commands (on Unix readable only by you); about 30 are kept | harmless |
 | `wt-stat-<profile>.json` | working-tree stat cache | harmless |
+| `codegraph/<16 hex>.json` (+ `.lock`) | what the last complete CodeGraph sync of a code root saw | the next lookup syncs |
 | `update/<branch with / replaced>/` (e.g. `update/kb-update-v0.1.1/`) | `update prepare` worktrees | use `kb update abandon <branch> --apply` instead (a dry-run without `--apply`) |
 | `cargo-target/` | default Cargo target dir of source bootstraps (override with `KB_CARGO_TARGET_DIR`; a relative value is resolved against the current directory) | the next bootstrap rebuilds all dependencies |
 

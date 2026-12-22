@@ -765,20 +765,28 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   (`sym`, `callers`, `impact`, `find` or a project capability an `exec` tool declares) to an
   ordered list of tools that answer it. Unknown fields,
   unknown tools in routes, unsupported capabilities and duplicate ids are errors
-  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). Absent file: defaults
+  (`CONFIG_INVALID` at run time, `TOOLS_INVALID` in `validate`). At most 512 tools. Absent file: defaults
   `codegraph` → `rg` → `git-grep`.
 * **Code root**: the detected host repository, else the KB checkout. Answer paths are
   relative to it; its registry repo id (from `.kb.toml` or remotes) qualifies globs.
 * **Routing** (`sym`, `callers`, `impact <symbol>`, and `doc` for symbols): `--tool`, else the
-  route; a tool is skipped when its program does not resolve or `--version` fails; a tool
+  route; a tool is skipped when its program does not resolve or `--version` fails (not asked
+  of `codegraph` and `code-provider`, whose answers name the version); a tool
   that fails or does not find the symbol hands over to the next; each hand-over is a note.
   The first outcome that found the symbol wins, else the first non-empty outcome, else the
   first outcome; with no outcome at all `TOOL_UNAVAILABLE` (65) with `details.attempts`.
   `find` uses the first available tool. Routing never depends on model output.
-* **Adapters**: `codegraph` runs `status` (absent index → unavailable; kb never creates an
-  index), `sync` when `sync = "auto"`, then `query`/`callers`/`impact` with `--json` in the
+* **Adapters**: `codegraph` runs `sync` (when `sync = "auto"`), `status`, then
+  `query`/`callers`/`impact` with `--json` in the
   code root; non-exact symbol matches are dropped once an exact one exists and are labelled
-  `similar` otherwise. `code-provider` sends a `kb.code.v1` request for the code root's
+  `similar` otherwise. An index absent from exactly this root (`status` decides; an index of
+  a parent directory or another work tree counts as absent) makes it unavailable; kb never
+  creates one. `sync` and `status` are skipped when a digest of what a sync looks at (`HEAD`,
+  `git status` and the metadata of the files it lists, `codegraph.json`, `info/exclude`, the
+  program) and the identity of the index database equal those recorded after the last
+  complete sync (`tools/codegraph/freshness.rs`); without a digest it always syncs. Syncs of
+  one root take an advisory lock in the cache, wait up to 20 s for a foreign holder of the
+  index and have 300 s by default. `code-provider` sends a `kb.code.v1` request for the code root's
   `HEAD` and validates the response against Git objects (§ ADR 0011); answers are labelled
   with the commit. `ripgrep` and `git-grep` search with fixed strings by default, smart
   case, at most 20 matches per file and 500 characters of a matched line, ranked from path
@@ -789,7 +797,8 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   or inside an unclosed `<` is not declared there), `callers` and `impact` its other
   whole-word uses, a typed use such as `val x: Name` among them. Every tool starts without
   a shell, in the code root, with telemetry, update checks and daemons disabled, under its
-  deadline; lookups also under 16 MiB stdout and 1 MiB stderr (`process::capture`).
+  deadline; lookups also under 16 MiB stdout (128 MiB for `codegraph impact`) and 1 MiB
+  stderr (`process::capture`).
 * **`exec`** (any command-line tool): expands the `args` template (`{subject}`, `{args}`,
   `{file}`, `{kind}`, `{depth}`, `{limit}`, `{globs}`, `{root}`, `{kb}`; an argument with an
   absent optional value is dropped; input a template cannot carry is refused), runs the
@@ -814,7 +823,7 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   recognizes and the end, for a success the first quarter and the end, with `omitted` items
   between them. On Unix kb forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the command's
   process group, kills it after three seconds and exits 128 + signal; the deadline and the
-  loss of kb's parent process (not under `nohup`) end the group in the same way. On Windows
+  loss of kb's parent process (not under `nohup` or for a background job) end the group in the same way. On Windows
   a command is killed at its deadline, and console events reach it directly.
 * **Answer** (`kb.answer.v1`, the `result` of the agent commands inside `kb.cli.v1`):
   `command`, `subject`, `sources[]` (`id`, `adapter`, `version?`, `state`), `items[]` (`kind`,
@@ -919,7 +928,9 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   lines, at least six each.
   Commands come only from the registry; nothing a record supplies is executed (ADR 0015).
 * **`tools`** lists routes (and the tool that would answer), tools with adapter,
-  capabilities, version, availability and the CodeGraph index state; it never syncs.
+  capabilities, version, availability and whether the code root has a CodeGraph index. It
+  asks for the versions of at most 8 programs at a time and starts no CodeGraph process.
+  `--brief` prints every capability as a word list, outside the `--lines` bound.
   **`doctor`** adds `tools` (fail when a routed capability has no available tool, warn when
   symbol requests fall back to lexical answers or a check program is missing) and
   `code-index` (warn when the routed CodeGraph index is absent or incomplete).

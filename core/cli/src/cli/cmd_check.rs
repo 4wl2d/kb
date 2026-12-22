@@ -37,7 +37,7 @@ const LEAST: usize = 6;
 
 /// What a failed check printed, or the findings of the knowledge validation.
 enum Evidence {
-    Printed(Item, Output),
+    Printed(Box<Item>, Output),
     Findings(Vec<Item>),
 }
 
@@ -194,7 +194,7 @@ pub fn run(ctx: &Ctx, args: &CheckArgs) -> Result<CommandOutput> {
                     name_log(&mut answer, &tool.id, &run);
                     unsaved |= run.log.problem().is_some();
                     evidence.push(Evidence::Printed(
-                        Item::new("output", "registry").name(tool.id.clone()),
+                        Box::new(Item::new("output", "registry").name(tool.id.clone())),
                         Output::of(&[&run.stdout, &run.stderr]),
                     ));
                 }

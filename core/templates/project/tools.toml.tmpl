@@ -9,8 +9,9 @@
 schema = 1
 
 # Structural code navigation over the host's live CodeGraph index. kb runs the
-# incremental `codegraph sync` before each query (sync = "never" queries as is) and never
-# creates the index: run `codegraph init --yes <host root>` once per checkout.
+# incremental `codegraph sync` before a query when something changed (sync = "never"
+# queries as is) and never creates the index: run `codegraph init --yes <host root>` once
+# per checkout.
 [[tool]]
 id = "codegraph"
 adapter = "codegraph"

@@ -555,6 +555,7 @@ pub fn callers(ctx: &Ctx, args: &CallersArgs) -> Result<CommandOutput> {
     }
     answer.at_least = outcome.at_least;
     answer.items = items;
+    answer.total = outcome.total.unwrap_or_default();
     // A few call sites are what gets read next: show them with the answer.
     if found && (1..=FEW_PLACES).contains(&answer.items.len()) {
         attach_places(&ws, &mut answer, LEAD_LINES, TRAIL_LINES);
