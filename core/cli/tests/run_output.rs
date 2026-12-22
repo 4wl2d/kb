@@ -517,6 +517,13 @@ fn a_later_tool_that_finds_nothing_answers_for_a_failed_one() {
         // `{"items": []}` was read: nothing else is in the log.
         assert!(v["meta"].get("logs").is_none(), "{v}");
     }
+    // Near misses say more than nothing.
+    let near = "{\"items\": [{\"name\": \"x1\"}], \"found\": false}\n";
+    w.prints("first", nothing, "", 0);
+    w.prints("second", near, "", 0);
+    let v = json(&w.kb(&["--json", "run", "owners", "x"]));
+    assert_eq!(v["result"]["sources"][0]["id"], "second");
+    assert_eq!(items(&v)[0]["name"], "x1");
 }
 
 #[test]
