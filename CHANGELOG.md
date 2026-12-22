@@ -36,6 +36,62 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   and names in another letter case, and answers a path that names no file with the nearest
   ones.
 
+### Connected tools and project commands (unreleased)
+
+- `sym`, `callers` and `impact <symbol>` start one CodeGraph process instead of five when
+  nothing changed since the last complete sync, and three otherwise. kb compares the commit,
+  `git status` with the metadata of the files it lists, `codegraph.json`,
+  `.git/info/exclude`, the program and the index database with a record in its cache; where
+  that says too little, every lookup syncs. Parallel lookups share a sync, and an index held
+  by another process is waited for (up to 20 seconds) instead of answered from text.
+- A CodeGraph index counts only for exactly the code root, not for a nested work tree. When
+  a sync fails, the note gives the reason, and messages name the project capability that
+  creates or syncs the index. `sym Type.member` finds what the index stores as
+  `Type::member`, `callers` reports the tool's own total, and `impact` no longer fails on
+  symbols that very much code depends on.
+- `kb tools` asks for versions side by side and starts no CodeGraph process (`version` is
+  absent from its row and from `meta.probes`). `kb tools --brief` lists the routes, every
+  project capability as one word list and the missing tools with the reason. A registry may
+  hold 512 tools (was 64).
+- `kb run`: a command that ran and failed is `COMMAND_FAILED` (exit 47, additive) with its
+  output as the answer, instead of `TOOL_UNAVAILABLE` with one line of stderr. The answer
+  shows the lines that locate the failure and the end of the output, and counts the lines
+  left out. A success without output on stdout states the exit code and the last useful
+  lines of stderr. `--detail` prints up to 200 output lines without item prefixes.
+- `kb run` and `kb check` keep the full output of a command in a private log under
+  `.cache/runs/` (at most 64 MiB each, about 30 kept), named in the answer and in
+  `meta.logs[]`. They no longer end a command for the amount of its output or wait for
+  background processes that hold it open, and return the partial output at the deadline.
+- On Unix `kb run` and `kb check` pass `SIGTERM`, `SIGINT` and `SIGHUP` on to the command,
+  kill what is left after three seconds and exit with 128 plus the signal number. The
+  command also ends when the process that started kb disappears, except under `nohup` and
+  for a background job of a script.
+- `kb check` lists every result first, then the output of the failed checks. A FILE that is
+  neither in the work tree nor at `HEAD` is `NOT_FOUND`; deleted files are skipped with a
+  note. Knowledge is validated when the configuration, registry or records changed, not for
+  `tools.toml` alone. `command` tools receive the variables of their `env` table.
+
+### KB checkouts, engines and snapshots (unreleased)
+
+- KB checkouts without engine sources (`project/`, `.gitignore`, `core/release.toml`,
+  `core/templates` and `core/skills`) are a documented mode
+  ([docs/downstream.md](docs/downstream.md)): the installed `kb` serves them in-process, and
+  only the contract versions have to match. Checkouts with engine sources keep the exact
+  rule. A generated skill bundle names the `engine_version` of the checkout's manifest.
+- A `kb` started by a script or hook of another engine selects its engine normally instead
+  of failing with `RUNTIME_INCOMPATIBLE`; a runtime that only calls `kb` again is stopped.
+- A linked Git work tree inside another checkout no longer uses the KB of that checkout
+  silently: without a KB of its own it is a `CONFIG_INVALID` that names both.
+- `kb engine bootstrap` and `kb engine package` build through `rustup run <release>` when the
+  `rustc` on PATH is not the pinned release and rustup has it. kb installs no toolchain.
+- Reading an unchanged snapshot starts three Git processes in the mirror instead of seven,
+  with the same freshness check, and an unusable mirror is replaced. `kb impact` and
+  `kb check` resolve a revision named twice once.
+- `kb doc` suggests a `kb read` of the whole definition, notes a path that is not in the
+  checkout and says when the KB has no knowledge records.
+- `kb update` settles a conflict in `project/README.md`, the placeholder `kb init` replaces,
+  in favour of the downstream and lists it as `resolved`. Other conflicts still stop it.
+
 ### kb command (unreleased)
 
 One installed `kb` command replaces the per-checkout launcher `./kbw`

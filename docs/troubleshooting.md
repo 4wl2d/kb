@@ -346,7 +346,8 @@ nothing is written:
   the registry through review. Never weaken a check or edit `tools.toml` to make it pass.
 
 `kb check <file>` exits 16 (`NOT_FOUND`) when a named file is neither in the work tree nor
-at `HEAD`; `details.missing[]` lists them. Names are relative to the current directory.
+at `HEAD`; `details.missing[]` lists them. Names are relative to the current
+directory or to the root of the checkout.
 
 ## COMMAND_FAILED
 

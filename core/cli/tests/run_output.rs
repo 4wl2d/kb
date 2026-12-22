@@ -796,6 +796,13 @@ fn check_refuses_names_that_are_not_files() {
         );
         // Files of another repository are not looked up here.
         assert_eq!(code(&with(&["backend:src/api/x.rs"])), 0);
+        // Below the root a name from there, as kb prints it, is as good as a relative one.
+        for name in ["Main.kt", "app/Main.kt", "./Main.kt", "../app/Main.kt"] {
+            let args = w.args(&[plan, &[name]].concat());
+            let o = w.sb.kb(&w.host.join("app"), &args, &[]);
+            assert_eq!(code(&o), 0, "{name}: {}", stderr(&o));
+            assert!(stdout(&o).contains("lint"), "{name}: {}", stdout(&o));
+        }
     }
 }
 

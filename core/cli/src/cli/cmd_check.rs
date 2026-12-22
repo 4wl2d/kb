@@ -84,17 +84,14 @@ pub fn run(ctx: &Ctx, args: &CheckArgs) -> Result<CommandOutput> {
         let files: Vec<String> = changed.into_iter().map(|f| f.path).collect();
         (files, format!("changes since {base}"))
     } else {
-        let mut files = Vec::new();
+        let mut named = Vec::new();
         for f in &args.files {
-            files.push(super::cmd_context::host_relative(
-                f,
-                &cwd,
-                Some(ws.roots.code.as_path()),
-            )?);
+            let below_cwd =
+                super::cmd_context::host_relative(f, &cwd, Some(ws.roots.code.as_path()))?;
+            named.push((below_cwd, f.as_str()));
         }
-        files.sort();
-        files.dedup();
-        (files, deleted) = existing(&ws.roots.code, files)?;
+        let files;
+        (files, deleted) = existing(&ws.roots.code, named)?;
         (files, format!("{} file(s)", args.files.len()))
     };
     let mut answer = Answer::new("check", subject);
@@ -290,25 +287,43 @@ pub fn run(ctx: &Ctx, args: &CheckArgs) -> Result<CommandOutput> {
     Ok(agent::output(answer, lines, failure))
 }
 
-/// Split `files` into those of the work tree (with the `repo:path` names of other
-/// repositories, which only their globs can judge) and those deleted since `HEAD`. A name
-/// that is neither is a mistake: checking nothing for it would read as a success.
-fn existing(root: &Path, files: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+/// Split `files`, each with the name as it was given, into those of the work tree (with the
+/// `repo:path` names of other repositories, which only their globs can judge) and those
+/// deleted since `HEAD`. Below the root a name is relative to the current directory, or else
+/// one from the root, as kb prints it. A name that is neither is a mistake: checking nothing
+/// for it would read as a success.
+fn existing(root: &Path, files: Vec<(String, &str)>) -> Result<(Vec<String>, Vec<String>)> {
     let git = Git::new(root);
     let (mut present, mut deleted, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    for file in files {
-        let path = file.trim_end_matches('/');
-        if crate::glob::split_repo(&file).0.is_some() || root.join(path).symlink_metadata().is_ok()
-        {
+    'files: for (file, given) in files {
+        if crate::glob::split_repo(&file).0.is_some() {
             present.push(file);
-        } else if git
-            .output(&["cat-file", "-e", &format!("HEAD:{path}")])?
-            .ok()
-        {
-            deleted.push(file);
-        } else {
-            missing.push(file);
+            continue;
         }
+        let from_root = super::cmd_read::in_checkout(root, given);
+        let leaves = from_root.starts_with('/') || from_root.split('/').any(|part| part == "..");
+        for name in [Some(&file), (!leaves).then_some(&from_root)]
+            .into_iter()
+            .flatten()
+        {
+            let path = name.trim_end_matches('/');
+            if root.join(path).symlink_metadata().is_ok() {
+                present.push(name.clone());
+                continue 'files;
+            }
+            if git
+                .output(&["cat-file", "-e", &format!("HEAD:{path}")])?
+                .ok()
+            {
+                deleted.push(name.clone());
+                continue 'files;
+            }
+        }
+        missing.push(file);
+    }
+    for list in [&mut present, &mut deleted, &mut missing] {
+        list.sort();
+        list.dedup();
     }
     if missing.is_empty() {
         return Ok((present, deleted));
@@ -319,7 +334,7 @@ fn existing(root: &Path, files: Vec<String>) -> Result<(Vec<String>, Vec<String>
     ))
     .with_details(json!({ "missing": missing }))
     .with_hint(
-        "name files relative to the current directory; without FILE kb checks the changed ones",
+        "name files relative to the current directory or to the root of the checkout; without FILE kb checks the changed ones",
     ))
 }
 
