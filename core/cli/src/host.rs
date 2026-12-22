@@ -9,11 +9,13 @@ pub mod facts;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
 use crate::env::Env;
 use crate::error::{ErrorCode, KbError, Result};
+use crate::git::local::{Found, WorkTree};
 use crate::git::{self, Git};
 use crate::knowledge::{PinInfo, PinSource};
 use crate::model::{HOST_BINDING_FILE, HostBinding, LEGACY_HOST_BINDING_FILE, Registry};
@@ -37,9 +39,9 @@ pub struct HostContext {
     pub linked_worktree: bool,
     /// Host `HEAD` commit, if any.
     pub head: Option<String>,
-    /// Host remotes as (name, url). URLs may contain credentials: never print them unredacted.
+    /// See [`HostContext::remotes`].
     #[serde(skip)]
-    pub remotes: Vec<(String, String)>,
+    remotes: OnceLock<Vec<(String, String)>>,
     /// Host-relative path of the KB checkout when it is a submodule of the host.
     pub kb_submodule_path: Option<String>,
     /// Explicit host pin (submodule gitlink in host `HEAD`, or `.kb.toml pin`).
@@ -49,6 +51,15 @@ pub struct HostContext {
     /// File name the binding was read from.
     #[serde(skip)]
     pub binding_file: Option<&'static str>,
+}
+
+impl HostContext {
+    /// Host remotes as sorted (name, url). Read on first use: a host whose binding names its
+    /// repo never needs them. URLs may contain credentials: never print them unredacted.
+    pub fn remotes(&self) -> &[(String, String)] {
+        self.remotes
+            .get_or_init(|| remotes(&Git::new(&self.root)).unwrap_or_default())
+    }
 }
 
 /// How the host repo id was determined.
@@ -102,9 +113,18 @@ pub fn detect(env: &Env, host_override: Option<&Path>) -> Result<Option<HostCont
 /// Collect the host facts for a known host work tree root.
 fn inspect(root: &Path, kb_root: &Path) -> Result<HostContext> {
     let git = Git::new(root);
-    let (git_dir, git_common_dir) = git_dirs(root)?;
-    let head = git.resolve_commit("HEAD")?;
-    let remotes = remotes(&git)?;
+    let found = match git::local::discover(root) {
+        Found::WorkTree(w) => Some(w),
+        Found::Outside | Found::Unsure => None,
+    };
+    let head = match found.as_ref().and_then(WorkTree::head) {
+        Some(head) => head,
+        None => git.resolve_commit("HEAD")?,
+    };
+    let (git_dir, git_common_dir) = match found {
+        Some(w) => (w.git_dir, w.common_dir),
+        None => git_dirs(root)?,
+    };
     let (binding, binding_file) = match read_binding(root)? {
         Some((b, f)) => (Some(b), Some(f)),
         None => (None, None),
@@ -141,7 +161,7 @@ fn inspect(root: &Path, kb_root: &Path) -> Result<HostContext> {
         linked_worktree: git_dir != git_common_dir,
         git_common_dir,
         head,
-        remotes,
+        remotes: OnceLock::new(),
         kb_submodule_path,
         pin,
         binding,
@@ -159,9 +179,7 @@ pub fn identify_repo(host: &HostContext, registry: &Registry) -> Option<(String,
     {
         return Some((id.to_string(), RepoSource::BindingFile));
     }
-    let mut remotes: Vec<&(String, String)> = host.remotes.iter().collect();
-    remotes.sort();
-    remotes.into_iter().find_map(|(_, url)| {
+    host.remotes().iter().find_map(|(_, url)| {
         registry
             .repo_for_remote(url)
             .map(|r| (r.id.clone(), RepoSource::Remote))
@@ -201,6 +219,13 @@ fn canonical(p: &Path) -> Result<PathBuf> {
 
 /// Superproject work tree of the repository at `dir`, when it is a submodule checkout.
 fn superproject(dir: &Path) -> Result<Option<PathBuf>> {
+    // A submodule checkout lies inside the work tree of its superproject.
+    if dir
+        .parent()
+        .is_none_or(|parent| git::local::discover(parent) == Found::Outside)
+    {
+        return Ok(None);
+    }
     let o = Git::new(dir).output(&["rev-parse", "--show-superproject-working-tree"])?;
     let s = o.stdout_str().trim().to_string();
     if !o.ok() || s.is_empty() {
@@ -364,15 +389,17 @@ mod tests {
     use crate::model::registry::Repo;
 
     fn host(binding_repo: Option<&str>, remotes: &[(&str, &str)]) -> HostContext {
+        let mut remotes: Vec<(String, String)> = remotes
+            .iter()
+            .map(|(n, u)| (n.to_string(), u.to_string()))
+            .collect();
+        remotes.sort();
         HostContext {
             root: PathBuf::from("/nonexistent"),
             git_common_dir: PathBuf::from("/nonexistent/.git"),
             linked_worktree: false,
             head: None,
-            remotes: remotes
-                .iter()
-                .map(|(n, u)| (n.to_string(), u.to_string()))
-                .collect(),
+            remotes: OnceLock::from(remotes),
             kb_submodule_path: None,
             pin: None,
             binding: binding_repo.map(|r| HostBinding {

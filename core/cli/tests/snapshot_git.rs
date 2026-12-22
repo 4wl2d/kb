@@ -854,7 +854,7 @@ fn host_detection_uses_git_context_remotes_and_version_files() {
     assert_eq!(hc.pin, None);
     assert_eq!(hc.binding, None);
     assert!(hc.head.is_some());
-    assert_eq!(hc.remotes.len(), 1);
+    assert_eq!(hc.remotes().len(), 1);
     // Remote URLs are never serialized.
     assert!(!serde_json::to_string(&hc).unwrap().contains("token@"));
 

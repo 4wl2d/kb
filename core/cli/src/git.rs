@@ -7,6 +7,8 @@
 //! Inherited repository variables (`GIT_DIR`, `GIT_INDEX_FILE`, ...) are removed; only an
 //! explicit [`Git::with_index_file`] names another index.
 
+pub mod local;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -389,6 +391,11 @@ pub fn toplevel(path: &Path) -> Option<PathBuf> {
 }
 
 fn toplevel_uncached(path: &Path) -> Option<PathBuf> {
+    match local::discover(path) {
+        local::Found::WorkTree(w) => return Some(w.top),
+        local::Found::Outside => return None,
+        local::Found::Unsure => {}
+    }
     let g = Git::new(path);
     let o = g.output(&["rev-parse", "--show-toplevel"]).ok()?;
     if !o.ok() {
