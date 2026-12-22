@@ -381,3 +381,45 @@ fn read_refuses_traversal_git_metadata_and_binary_content() {
         assert_eq!(json(&output)["error"]["code"], "INVALID_INPUT");
     }
 }
+
+#[test]
+fn read_takes_open_and_oversized_line_numbers() {
+    let world = Workspace::new();
+    write(&world.host.join("src/a.txt"), "one\ntwo\nthree\n");
+    for lines in [&["2-"][..], &["2", "99999999999"], &["2-99999999999"]] {
+        let output = world.read(&[&["src/a.txt"], lines].concat());
+        assert!(output.status.success(), "{}", common::stderr(&output));
+        assert!(
+            stdout(&output).starts_with("src/a.txt\n2:\ttwo\n3:\tthree\n")
+                || stdout(&output).starts_with("src/a.txt\n2:two\n3:three\n"),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn read_does_not_suggest_a_deleted_file() {
+    let world = Workspace::new();
+    write(&world.host.join("ui/panel.rs"), "one\n");
+    write(&world.host.join("src/panel_snap.rs"), "two\n");
+    world.sandbox.commit_all(&world.host, "files");
+    fs::remove_file(world.host.join("ui/panel.rs")).unwrap();
+    let error = json(&world.read(&["--json", "ui/panel.rs"]))["error"].clone();
+    assert_eq!(error["code"], "NOT_FOUND");
+    assert_eq!(error["hint"], "similar: src/panel_snap.rs");
+    // Beside a range that can be read, the failed one keeps its hint in JSON as well.
+    let v = json(&world.read(&[
+        "--json",
+        "ui/panel.rs",
+        "1",
+        "2",
+        "src/panel_snap.rs",
+        "1",
+        "1",
+    ]));
+    assert_eq!(
+        v["result"]["ranges"][0]["hint"],
+        "similar: src/panel_snap.rs"
+    );
+}

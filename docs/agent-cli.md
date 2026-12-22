@@ -135,7 +135,8 @@ the next request:
   answer, files that hold more are searched again, up to 1000 lines each, so that
   `kb find 'fn ' src/lib.rs --lines 200` lists them all. Otherwise the total is a lower
   bound, with the note `at least N match(es) in F file(s): 20 were counted in each of M
-  file(s) that hold more`.
+  file(s) that hold more`; the keyword-led declarations of a bare identifier are looked
+  for in those files as well, so that they lead the answer.
 * `kb callers` with up to four callers attaches three lines above and eight below each
   call site.
 * `kb search` lists, after the records, up to eight code files whose names read like the
@@ -157,16 +158,19 @@ the next request:
 * `kb read` takes several ranges: files with their lines, or `FIRST LAST` alone for another
   range of the file named last (`kb read Login.kt 10 40 90 120 TokenStore.kt 1 30`). Lines
   are also written `FIRST-LAST`, and a location is read as kb and other tools print it
-  (`Login.kt:10-40`, `Login.kt:12`, `Login.kt:12:5`). A file without a last line shows 40
+  (`Login.kt:10-40`, `Login.kt:12`, `Login.kt:12:5`); `FIRST-` reads on to the end. A file without a last line shows 40
   lines, or `--lines N`, which also bounds the ranges that name one. One call reads up to
   12 ranges (more are `INVALID_INPUT`) and 240 lines in all: a long range leaves room for
   up to 80 lines of each one after it. A range that fails is reported in its place without
   costing the others; ranges beyond the 240 lines are named in a closing `-- not read`
   line.
 * A path may be given in full, with `./` or with inner `..`, as long as it is in the
-  checkout. In `kb find`, PATH is a file or a directory; a directory given as `--glob`
-  selects the files below it as well (one name without a `/`: every directory of that
-  name). PATH directories and pathless globs combine (`kb find text src --glob '*.kt'`).
+  checkout; on Windows with either separator. In `kb find`, PATH is a file or a directory
+  by exactly that path, whatever characters its name holds and also when Git ignores it
+  (`ripgrep`); one that does not exist is read as a glob, or named in a note when other
+  PATHs do. A directory given as `--glob` selects the files below it as well (one name
+  without a `/`: every directory of that name). PATH directories and pathless globs
+  combine (`kb find text src --glob '*.kt'`).
 
 A match or call site that is an import line (`import`, `package`, `use`, `pub use`,
 `using`, `#include`, `from x import y`) is listed and not shown, and an excerpt is left
@@ -285,8 +289,10 @@ lookup that is still worth making, if there is one:
 * `kb find --regex` with a pattern the tool cannot read fails with `INVALID_INPUT` and the
   reason, and is not handed to another tool.
 
-`kb find` through `ripgrep` searches every file that is not ignored, or that a glob or PATH
-names, hidden files included (never `.git`), and enters submodule work trees. The text scan behind the `sym` and
+`kb find` through `ripgrep` searches every file that is not ignored, hidden files included
+(never `.git`), and enters submodule work trees. An ignored file is searched when a glob
+selects it, inside an ignored directory only when a PATH names that directory or the file.
+A file with a NUL byte is binary and not searched. The text scan behind the `sym` and
 `callers` misses, `find` through `git-grep` and the name matching of `read` use Git's
 listing of tracked and untracked files that are not ignored: hidden files included,
 submodules not. `read` opens any existing file given by its exact path, ignored or not.

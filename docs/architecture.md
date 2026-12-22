@@ -793,12 +793,13 @@ speak to them; one **answer** format (`core/cli/src/answer.rs`) carries every re
   control characters is left out, and all excerpts of one answer together hold at most
   32 KiB.
 * **`read`**: `kb read <path> [FIRST [LAST]]` prints numbered lines of one file of the code
-  root's working tree, headed by its path: 40 lines from `FIRST` by default, at most 80; a
+  root's working tree, headed by its path: 40 lines from `FIRST` by default, at most 240; a
   longer request names the line to resume at, and the last line of the file is marked.
   Further ranges need `FIRST` and `LAST` of the first one:
   `kb read <path> FIRST LAST [[<path>] FIRST LAST]...`, a group without a path being another
-  range of the file named last; at most 12 ranges (more are `INVALID_INPUT`), 80 lines per
-  range and 240 per call, the ranges beyond 240 lines named in a closing `-- not read` line.
+  range of the file named last; at most 12 ranges (more are `INVALID_INPUT`) and 240 lines
+  per call, of which every later range is left up to 80, the ranges beyond 240 lines named
+  in a closing `-- not read` line.
   The path is exact, or a unique path suffix or file stem among the files Git lists; no such
   file and a range past the end are `NOT_FOUND`. `read` runs no tool and its result is not a
   `kb.answer.v1` answer.

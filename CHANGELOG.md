@@ -27,6 +27,10 @@ the release workflow builds archives when an owner pushes a `v0.1.0` tag.
   absolute paths of the checkout. A bare identifier lists its declarations first in every
   language and data files last, a long line shows the part that matched, and an invalid
   regular expression is `INVALID_INPUT` with the reason instead of `TOOL_UNAVAILABLE`.
+- An existing PATH of `kb find` is searched as that file or directory and not as a glob:
+  names with `[` or `*` work, `src` no longer includes `lib/src`, and an ignored directory
+  can be named. ripgrep's answers no longer depend on the order in which its threads read
+  binary files, and very long matching lines no longer end in `TOOL_UNAVAILABLE`.
 - `kb read` gives one range the 240 lines of a call instead of 80, takes `--lines N`, reads
   locations as they are printed (`path:12-40`, `path:12:5`), absolute paths in the checkout
   and names in another letter case, and answers a path that names no file with the nearest

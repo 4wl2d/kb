@@ -88,7 +88,11 @@ pub fn run(ctx: &Ctx, args: &ReadArgs) -> Result<CommandOutput> {
                     e.message,
                     hint.unwrap_or_default()
                 );
-                values.push(json!({"path": r.file, "error": e.message}));
+                let mut value = json!({"path": r.file, "error": e.message});
+                if let Some(hint) = &e.hint {
+                    value["hint"] = json!(hint);
+                }
+                values.push(value);
                 failure = failure.or(Some(e));
             }
         }
@@ -118,15 +122,15 @@ enum Lines {
     Span(u32, u32),
 }
 
-/// `12` or `12-40`; `None` for a word that is no line number, which names a file.
+/// `12`, `12-40` or `12-` (to the end); `None` for a word that is no line number, which
+/// names a file. A number no file has lines for is the largest there is.
 fn line_numbers(word: &str) -> Option<Lines> {
     let number = |text: &str| {
-        text.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| text.parse::<u32>().ok())
-            .flatten()
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u32>().unwrap_or(u32::MAX))
     };
     match word.split_once('-') {
+        Some((first, "")) => Some(Lines::Span(number(first)?, u32::MAX)),
         Some((first, last)) => Some(Lines::Span(number(first)?, number(last)?)),
         None => number(word).map(Lines::One),
     }
@@ -222,13 +226,20 @@ fn located<'a>(root: &Path, word: &'a str) -> (&'a str, Option<(u32, Option<u32>
 
 /// `file` as the checkout names it: its own absolute path is dropped, `.` and inner `..`
 /// are resolved. What stays absolute or leaves the checkout is refused by the path check.
-fn in_checkout(root: &Path, file: &str) -> String {
+pub(super) fn in_checkout(root: &Path, file: &str) -> String {
+    // Both separators name a path on Windows, where other tools print the other one.
+    let slashed = cfg!(windows).then(|| file.replace('\\', "/"));
+    let file = slashed.as_deref().unwrap_or(file);
     let path = Path::new(file);
     let inside = path.is_absolute().then(|| {
         rel_string(root, path).or_else(|| {
             // The checkout may be named through a link, as `/tmp` is on macOS.
+            let root = root.canonical().ok()?;
+            if path.canonical().is_ok_and(|path| path == root) {
+                return Some(String::new());
+            }
             let parent = path.parent()?.canonical().ok()?;
-            rel_string(&root.canonical().ok()?, &parent.join(path.file_name()?))
+            rel_string(&root, &parent.join(path.file_name()?))
         })
     });
     let file = inside.flatten().unwrap_or_else(|| file.to_owned());
@@ -443,7 +454,7 @@ fn match_path(root: &Path, selector: &str) -> Result<String> {
                     listed.len()
                 ),
             );
-            let near = similar(selector, &listed);
+            let near = similar(root, selector, &listed);
             Err(if near.is_empty() {
                 error
             } else {
@@ -467,7 +478,7 @@ fn match_path(root: &Path, selector: &str) -> Result<String> {
 /// every word of the requested file name, because the file was moved (`ui/panel.rs`),
 /// split (`panel/main.rs`) or named from memory. Those that share more of the requested
 /// path, then those with fewer other words, come first.
-fn similar(selector: &str, listed: &[String]) -> Vec<String> {
+fn similar(root: &Path, selector: &str, listed: &[String]) -> Vec<String> {
     let words = |path: &Path| -> BTreeSet<String> {
         name_words(&path.with_extension("").to_string_lossy())
             .into_iter()
@@ -508,9 +519,12 @@ fn similar(selector: &str, listed: &[String]) -> Vec<String> {
         })
         .collect();
     near.sort_unstable();
+    // Git also lists the files that were deleted without staging it.
     near.into_iter()
+        .map(|(_, _, _, path)| path)
+        .filter(|path| safe_join(root, path).is_ok_and(|p| p.is_file()))
         .take(3)
-        .map(|(_, _, _, path)| path.clone())
+        .cloned()
         .collect()
 }
 

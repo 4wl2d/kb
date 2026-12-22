@@ -3,6 +3,7 @@
 //! Lexical answers are labelled `lexical`: a text match is not a resolved reference.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -20,7 +21,10 @@ use crate::process::{Captured, Limits, capture};
 pub struct FindQuery {
     pub text: String,
     pub regex: bool,
-    /// Path globs to restrict the search (`!glob` excludes).
+    /// Files and directories of the code root to search, as they are; empty for all of it.
+    pub paths: Vec<String>,
+    /// Path globs to restrict the search (`!glob` excludes). Beside `paths` those that
+    /// select have no `/`.
     pub globs: Vec<String>,
     /// Ignore letter case also for a text that holds an upper-case letter.
     pub ignore_case: bool,
@@ -86,6 +90,13 @@ const SCAN_PER_FILE: usize = 200;
 /// Bytes ripgrep prints of a matched line: enough to find the match in a long line of
 /// prose or data, while a minified file stays small.
 const MAX_LINE_BYTES: &str = "4000";
+/// The same when so many long lines match that the first form exceeds the output limit.
+const SHORT_LINE_BYTES: &str = "300";
+/// Files named one by one to a further run; beyond that it searches like the first.
+const FILES_NAMED: usize = 100;
+/// Bytes ripgrep reads of a file at first. It recognises a binary file by a NUL byte in
+/// what it has read before it prints a match.
+const FIRST_READ: u64 = 64 * 1024;
 /// Characters an item keeps of a matched line: one line of a minified file must not make
 /// an answer megabytes large, in JSON either. Decisions are made on the whole line.
 const MAX_HIT_TEXT: usize = 500;
@@ -265,6 +276,44 @@ fn rank_hits<'a>(hits: &'a [Hit], q: &FindQuery) -> Vec<&'a Hit> {
     ranked.into_iter().map(|(_, _, hit)| hit).collect()
 }
 
+/// A path as a glob that selects it alone.
+pub fn literal_glob(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if "*?[]{}\\".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The files a query covers as Git pathspecs.
+fn pathspecs(paths: &[String], globs: &[String]) -> Vec<String> {
+    let (excluded, selected): (Vec<&String>, Vec<&String>) =
+        globs.iter().partition(|glob| glob.starts_with('!'));
+    let mut specs: Vec<String> = if paths.is_empty() {
+        selected.iter().map(|glob| git_glob(glob)).collect()
+    } else if selected.is_empty() {
+        paths
+            .iter()
+            .map(|path| format!(":(literal){path}"))
+            .collect()
+    } else {
+        paths
+            .iter()
+            .flat_map(|path| {
+                let dir = literal_glob(path);
+                selected
+                    .iter()
+                    .map(move |glob| format!(":(glob){dir}/**/{glob}"))
+            })
+            .collect()
+    };
+    specs.extend(excluded.iter().map(|glob| git_glob(glob)));
+    specs
+}
+
 fn git_glob(glob: &str) -> String {
     let (magic, path) = glob
         .strip_prefix('!')
@@ -283,6 +332,7 @@ fn matches(
     q: &FindQuery,
     max: usize,
     only: &[String],
+    columns: &str,
 ) -> Result<Captured> {
     let max = max.to_string();
     if tool.adapter == AdapterKind::Ripgrep {
@@ -303,8 +353,13 @@ fn matches(
             // The number of files searched, for a miss.
             "--stats",
             "--max-columns",
-            MAX_LINE_BYTES,
+            columns,
             "--max-columns-preview",
+            // Named files are read like those that are found, and paths are printed as
+            // this checkout writes them on every system.
+            "--no-mmap",
+            "--path-separator",
+            "/",
             "--max-count",
             &max,
         ]
@@ -326,10 +381,7 @@ fn matches(
             args.extend(["--glob".into(), "!.git".into()]);
         }
         args.extend(["-e".into(), q.text.clone(), "--".into()]);
-        if only.is_empty() {
-            args.push(".".into());
-        }
-        args.extend(only.iter().map(|path| format!("./{path}")));
+        args.extend(operands(if only.is_empty() { &q.paths } else { only }));
         return run_tool(program, &args, roots, tool.timeout());
     }
     let mut args: Vec<String> = ["grep", "-z", "-n", "-I", "--untracked", "--max-count", &max]
@@ -341,11 +393,59 @@ fn matches(
     }
     args.push(if q.regex { "-E" } else { "-F" }.into());
     args.extend(["-e".into(), q.text.clone(), "--".into()]);
-    if only.is_empty() {
-        args.extend(q.globs.iter().map(|g| git_glob(g)));
-    }
-    args.extend(only.iter().map(|path| format!(":(literal){path}")));
+    args.extend(if only.is_empty() {
+        pathspecs(&q.paths, &q.globs)
+    } else {
+        pathspecs(only, &[])
+    });
     git(roots, &args, tool.timeout())
+}
+
+/// What ripgrep searches: these files and directories, or the code root.
+fn operands(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        return vec![".".into()];
+    }
+    paths.iter().map(|path| format!("./{path}")).collect()
+}
+
+/// Drop the matches of binary files that ripgrep printed: it reads a file in parts, whose
+/// size depends on the files the same thread read before, and stops at a NUL byte, so
+/// whether a match ahead of a late NUL is printed changes from run to run. Files that were
+/// `named` are searched whatever they hold, so all of them are looked at.
+fn drop_binary(hits: &mut Vec<Hit>, code: &Path, named: bool) {
+    let binary: BTreeSet<String> = hits
+        .chunk_by(|a, b| a.path == b.path)
+        .map(|rows| &rows[0].path)
+        .filter(|path| holds_nul(&code.join(path), named).unwrap_or(false))
+        .cloned()
+        .collect();
+    if !binary.is_empty() {
+        hits.retain(|hit| !binary.contains(&hit.path));
+    }
+}
+
+/// Does the file hold a NUL byte? Files that ripgrep has judged as a whole are taken as
+/// text, unless `all` are to be read, and so is UTF-16, which it decodes.
+fn holds_nul(path: &Path, all: bool) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    if !all && file.metadata()?.len() <= FIRST_READ {
+        return Ok(false);
+    }
+    let mut part = vec![0; FIRST_READ as usize];
+    let mut first = true;
+    loop {
+        let read = file.read(&mut part)?;
+        let part = &part[..read];
+        if read == 0 || (first && (part.starts_with(b"\xff\xfe") || part.starts_with(b"\xfe\xff")))
+        {
+            return Ok(false);
+        }
+        if part.contains(&0) {
+            return Ok(true);
+        }
+        first = false;
+    }
 }
 
 /// Kind in the details of the error for a pattern the search tool cannot read.
@@ -380,14 +480,19 @@ fn failed(adapter: &str, q: &FindQuery, out: &Captured) -> KbError {
         ))
         .with_details(json!({ "kind": INVALID_REGEX }))
         .with_hint("without --regex the text is searched as written"),
-        None => KbError::new(
-            ErrorCode::ToolUnavailable,
-            format!(
-                "{adapter} exited {}: {}",
-                out.exit_code,
-                crate::git::redact(stderr.trim())
-            ),
-        ),
+        None => {
+            // Several threads report what they could not read in no fixed order.
+            let mut lines: Vec<&str> = stderr.trim().lines().collect();
+            lines.sort_unstable();
+            KbError::new(
+                ErrorCode::ToolUnavailable,
+                format!(
+                    "{adapter} exited {}: {}",
+                    out.exit_code,
+                    crate::git::redact(&lines.join("\n"))
+                ),
+            )
+        }
     }
 }
 
@@ -408,9 +513,31 @@ pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Res
     } else {
         "git-grep"
     };
+    let run = |q: &FindQuery, max: usize, only: &[String]| match matches(
+        tool,
+        probe,
+        roots,
+        q,
+        max,
+        only,
+        MAX_LINE_BYTES,
+    ) {
+        Err(e) if adapter == "ripgrep" && e.details["kind"] == "stdout-limit" => {
+            matches(tool, probe, roots, q, max, only, SHORT_LINE_BYTES)
+        }
+        out => out,
+    };
+    let read = |out: &Captured, only: &[String]| {
+        let mut hits = parse_hits(&out.stdout);
+        if adapter == "ripgrep" {
+            let named = !only.is_empty() || !q.paths.is_empty();
+            drop_binary(&mut hits, &roots.code, named);
+        }
+        hits
+    };
     // One more match than is kept of a file tells that the file has more.
-    let out = matches(tool, probe, roots, q, MATCHES_PER_FILE + 1, &[])?;
-    let mut hits = parse_hits(&out.stdout);
+    let out = run(q, MATCHES_PER_FILE + 1, &[])?;
+    let mut hits = read(&out, &[]);
     // Both tools exit 1 for "no match"; 2 and above are errors. ripgrep also exits 2 when
     // it could not read some of the files, with the matches of all others.
     if out.exit_code > 1 && hits.is_empty() {
@@ -422,7 +549,7 @@ pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Res
         outcome.notes.push(format!(
             "{adapter} could not read {} path(s), such as {}",
             stderr.lines().count(),
-            crate::git::redact(stderr.lines().next().unwrap_or_default())
+            crate::git::redact(stderr.lines().min().unwrap_or_default())
         ));
     }
     outcome.searched = files_searched(&out.stdout);
@@ -430,15 +557,39 @@ pub fn find(tool: &ToolSpec, probe: &Probe, roots: &Roots, q: &FindQuery) -> Res
     let mut per_file = MATCHES_PER_FILE;
     if !cut.is_empty()
         && hits.len() < q.wanted
-        && let Ok(full) = matches(tool, probe, roots, q, MATCHES_IN_FULL + 1, &cut)
+        && let Ok(full) = run(q, MATCHES_IN_FULL + 1, &cut)
     {
-        let mut full = parse_hits(&full.stdout);
+        let mut full = read(&full, &cut);
         let still_cut = cut_files(&mut full, MATCHES_IN_FULL);
-        hits.retain(|hit| cut.binary_search(&hit.path).is_err());
+        // A file that could not be read again keeps the matches it has.
+        let again: BTreeSet<&str> = full.iter().map(|hit| hit.path.as_str()).collect();
+        hits.retain(|hit| !again.contains(hit.path.as_str()));
+        cut.retain(|path| !again.contains(path.as_str()));
+        if cut.is_empty() {
+            per_file = MATCHES_IN_FULL;
+        }
+        cut.extend(still_cut);
         hits.append(&mut full);
         hits.sort();
-        cut = still_cut;
-        per_file = MATCHES_IN_FULL;
+    } else if !cut.is_empty() && q.names_a_symbol() {
+        // The lines that declare the name lead the answer, also when they stand below
+        // more uses than are read of a file.
+        let declarations = FindQuery {
+            text: definition_pattern(&q.text),
+            regex: true,
+            ..q.clone()
+        };
+        let only: &[String] = if cut.len() <= FILES_NAMED { &cut } else { &[] };
+        if let Ok(out) = run(&declarations, MATCHES_PER_FILE, only) {
+            let declares = declaration_matcher(&q.text);
+            hits.extend(
+                read(&out, only)
+                    .into_iter()
+                    .filter(|hit| declares(&hit.text)),
+            );
+            hits.sort();
+            hits.dedup();
+        }
     }
     outcome.found = !hits.is_empty();
     outcome.at_least = !cut.is_empty();
@@ -515,13 +666,13 @@ fn count_files(out: Captured, separator: u8) -> Option<usize> {
     })
 }
 
-/// How many files a text search with these globs covers: what a miss was checked against.
-/// `None` when the tool cannot list its files (a project `exec` tool, no Git work tree).
+/// How many files a text search covers: what a miss was checked against. `None` when the
+/// tool cannot list its files (a project `exec` tool, no Git work tree).
 pub fn searched_files(
     tool: &ToolSpec,
     probe: &Probe,
     roots: &Roots,
-    globs: &[String],
+    q: &FindQuery,
 ) -> Option<usize> {
     match tool.adapter {
         AdapterKind::Ripgrep => {
@@ -530,11 +681,11 @@ pub fn searched_files(
             if let Some(mount) = &roots.kb_mount {
                 args.extend(["--glob".into(), format!("!{mount}/**")]);
             }
-            for g in globs {
+            for g in &q.globs {
                 args.extend(["--glob".into(), g.clone()]);
             }
-            args.extend(["--glob".into(), "!.git".into()]);
-            args.extend(["--".into(), ".".into()]);
+            args.extend(["--glob".into(), "!.git".into(), "--".into()]);
+            args.extend(operands(&q.paths));
             let out = run_tool(program, &args, roots, tool.timeout()).ok()?;
             // ripgrep exits 1 when the globs select no file.
             if out.exit_code == 1 && out.stdout.is_empty() {
@@ -545,7 +696,7 @@ pub fn searched_files(
         AdapterKind::GitGrep => {
             let mut args: Vec<String> = LIST_FILES.iter().map(|s| s.to_string()).collect();
             args.push("--".into());
-            args.extend(globs.iter().map(|g| git_glob(g)));
+            args.extend(pathspecs(&q.paths, &q.globs));
             count_files(git(roots, &args, tool.timeout()).ok()?, 0)
         }
         _ => None,
@@ -649,7 +800,7 @@ fn scan(roots: &Roots, name: &str, timeout: u64) -> Result<Scan> {
     if !cut.is_empty() && name == leaf(name) {
         let pattern = definition_pattern(name);
         // Naming more files than this costs more than reading the others.
-        let only: &[String] = if cut.len() <= 100 { &cut } else { &[] };
+        let only: &[String] = if cut.len() <= FILES_NAMED { &cut } else { &[] };
         declarations.extend(
             run(&["-E", "-e", &pattern], only)?
                 .into_iter()
@@ -1033,6 +1184,7 @@ mod tests {
             b"b/Row.kt\x001:Row\na/Row.kt\x001:Row\nz/RowDriver.kt\x009:Row\na/DriverRow.kt\x001:Row\na/Unrelated.kt\x001:Row\na/Row.kt\x003:Row\n",
         );
         let q = FindQuery {
+            paths: Vec::new(),
             text: "Row".into(),
             regex: false,
             globs: Vec::new(),
@@ -1062,6 +1214,7 @@ mod tests {
             b"a/data.json\x001:\"Store\": 1\na/use.rs\x001:use lib::Store;\na/use.rs\x002:Store::open()\nb/store.rs\x007:Store::close()\nb/store.rs\x009:pub struct Store {\nc/other.rs\x003:trait Store {}\nd/doc.md\x001:The class Store\nd/mod.rs\x001:// the struct Store\n",
         );
         let mut q = FindQuery {
+            paths: Vec::new(),
             text: "Store".into(),
             regex: false,
             globs: Vec::new(),
@@ -1110,6 +1263,53 @@ mod tests {
         assert_eq!(cut_files(&mut hits, 2), ["b"]);
         assert_eq!(hits.len(), 4);
         assert!(cut_files(&mut hits, 2).is_empty());
+    }
+
+    #[test]
+    fn matches_of_binary_files_are_dropped_wherever_the_nul_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "beacon\n".repeat(20_000);
+        let files: [(&str, Vec<u8>); 4] = [
+            ("late", [long.as_bytes(), b"\0"].concat()),
+            ("small", b"beacon\n\0".to_vec()),
+            ("text", long.clone().into_bytes()),
+            (
+                "utf16",
+                [b"\xff\xfe".as_slice(), &b"b\0".repeat(70_000)].concat(),
+            ),
+        ];
+        let mut hits = Vec::new();
+        for (path, bytes) in &files {
+            std::fs::write(dir.path().join(path), bytes).unwrap();
+            hits.push(Hit {
+                path: path.to_string(),
+                line: 1,
+                text: "beacon".into(),
+            });
+        }
+        let left = |named: bool| -> Vec<String> {
+            let mut hits = hits.clone();
+            drop_binary(&mut hits, dir.path(), named);
+            hits.into_iter().map(|hit| hit.path).collect()
+        };
+        // ripgrep never prints a match of the small one, unless it is named.
+        assert_eq!(left(false), ["small", "text", "utf16"]);
+        assert_eq!(left(true), ["text", "utf16"]);
+    }
+
+    #[test]
+    fn paths_and_globs_become_pathspecs() {
+        let words =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            pathspecs(&words(&["app/[id]"]), &words(&["!*.md"])),
+            [":(literal)app/[id]", ":(exclude,glob)**/*.md"]
+        );
+        assert_eq!(
+            pathspecs(&words(&["app/[id]"]), &words(&["*.kt"])),
+            [":(glob)app/\\[id\\]/**/*.kt"]
+        );
+        assert_eq!(pathspecs(&[], &words(&["/a.kt"])), [":(glob)a.kt"]);
     }
 
     #[test]

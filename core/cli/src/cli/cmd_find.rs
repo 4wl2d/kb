@@ -13,6 +13,7 @@ use super::Ctx;
 use super::agent;
 use super::args::FindArgs;
 use super::cmd_code::{self, Sighting};
+use super::cmd_read;
 use crate::answer::{Answer, EXCERPT_LINES, Item};
 use crate::error::{KbError, Result};
 use crate::model::tools::Capability;
@@ -26,22 +27,26 @@ pub fn run(ctx: &Ctx, args: &FindArgs) -> Result<CommandOutput> {
         ));
     }
     let ws = agent::workspace(ctx)?;
-    let requested = requested_globs(&ws.roots.code, args)?;
+    let (requested, unknown) = requested_scope(&ws.roots.code, args)?;
     let lines = agent::lines(args.answer.lines);
     let (mut query, mut outcome, mut searched, mut notes) =
         search(&ws, args, &requested, &args.text, args.regex, lines)?;
-    let mut globs = requested.clone();
+    let mut scope = requested.clone();
     // Globs that select no file are usually right about the name and wrong about its
     // case, or name a directory: look there instead of answering only that they were wrong.
-    if !outcome.found && searched == Some(0) {
-        for (candidate, what) in glob_fallbacks(&requested) {
+    if !outcome.found && searched == Some(0) && requested.paths.is_empty() {
+        for (globs, what) in glob_fallbacks(&requested.globs) {
+            let candidate = Scope {
+                globs,
+                ..Scope::default()
+            };
             let (q, o, n, mut more) = search(&ws, args, &candidate, &args.text, args.regex, lines)?;
             if o.found || n.is_some_and(|n| n > 0) {
                 more.push(format!(
                     "the glob(s) select no file as written; searched {what}"
                 ));
                 (query, outcome, searched, notes) = (q, o, n, more);
-                globs = candidate;
+                scope = candidate;
                 break;
             }
         }
@@ -54,9 +59,10 @@ pub fn run(ctx: &Ctx, args: &FindArgs) -> Result<CommandOutput> {
         && declared_name(args).is_none()
         && let Some(words) = loose_words(&args.text)
     {
-        let (q, mut o, _, _) = search(&ws, args, &globs, &all_words(&words), true, lines)?;
+        let (q, mut o, _, _) = search(&ws, args, &scope, &all_words(&words), true, lines)?;
         if o.found {
             o.notes.clear();
+            o.at_least |= o.items.len() > NEAR_MATCHES;
             o.items.truncate(NEAR_MATCHES);
             (query, outcome) = (q, o);
             loose = Some(words);
@@ -67,8 +73,8 @@ pub fn run(ctx: &Ctx, args: &FindArgs) -> Result<CommandOutput> {
     let mut outline_cut = false;
     if !outcome.found
         && searched == Some(1)
-        && !globs.is_empty()
-        && let Ok((_, o, _, _)) = search(&ws, args, &globs, OUTLINE, true, lines)
+        && scope != Scope::default()
+        && let Ok((_, o, _, _)) = search(&ws, args, &scope, OUTLINE, true, lines)
     {
         outline_cut = o.at_least;
         // The search ignores case and file type; the outline does not: a heading is a
@@ -97,6 +103,12 @@ pub fn run(ctx: &Ctx, args: &FindArgs) -> Result<CommandOutput> {
         matches!(outcome.source.adapter.as_str(), "ripgrep" | "git-grep") && query.names_a_symbol();
     answer.at_least = outcome.at_least;
     answer.source(outcome.source.clone());
+    if !unknown.is_empty() {
+        answer.note(format!(
+            "not searched, no such file or directory: {}",
+            unknown.join(", ")
+        ));
+    }
     for n in notes.into_iter().chain(outcome.notes) {
         answer.note(n);
     }
@@ -139,12 +151,20 @@ pub fn run(ctx: &Ctx, args: &FindArgs) -> Result<CommandOutput> {
     Ok(agent::output(answer, args.answer.lines, failure))
 }
 
-/// One pass over the `find` route with the given globs: the query, the first tool's
+/// Where a request searches: these files and directories of the checkout (all of it when
+/// there are none), restricted by the globs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Scope {
+    paths: Vec<String>,
+    globs: Vec<String>,
+}
+
+/// One pass over the `find` route in the given scope: the query, the first tool's
 /// outcome, the number of files it covered when it missed, and the hand-over notes.
 fn search(
     ws: &agent::Workspace,
     args: &FindArgs,
-    globs: &[String],
+    scope: &Scope,
     text: &str,
     regex: bool,
     lines: usize,
@@ -152,7 +172,8 @@ fn search(
     let query = grep::FindQuery {
         text: text.to_owned(),
         regex,
-        globs: globs.to_vec(),
+        paths: scope.paths.clone(),
+        globs: scope.globs.clone(),
         ignore_case: args.ignore_case,
         wanted: lines,
     };
@@ -201,10 +222,7 @@ fn search(
                 &tools::exec::ExecRequest {
                     capability: "find".into(),
                     subject: text.to_owned(),
-                    globs: globs
-                        .iter()
-                        .map(|glob| glob.trim_start_matches('/').to_owned())
-                        .collect(),
+                    globs: scope.as_globs(&ws.roots.code),
                     limit: lines,
                     ..tools::exec::ExecRequest::default()
                 },
@@ -216,7 +234,7 @@ fn search(
                 if !outcome.found {
                     searched = outcome
                         .searched
-                        .or_else(|| grep::searched_files(tool, &probe, &ws.roots, globs));
+                        .or_else(|| grep::searched_files(tool, &probe, &ws.roots, &query));
                 }
                 result = Some(outcome);
                 break;
@@ -244,73 +262,163 @@ const OUTLINE: &str = "^[[:space:]]*((public|private|internal|protected|override
 /// the search returned (already trimmed).
 const OUTLINE_CODE: &str = "^((public|private|internal|protected|override|suspend|inline|data|sealed|abstract|open|export|pub|pub\\([a-z ]*\\)|static|final|async|actual|expect|annotation|value|companion)\\s+)*(fn|def|class|struct|enum|trait|interface|func|function|fun|object|protocol|module|impl|typealias|record)\\s";
 
-/// The globs of a request as the search tools read them: those of `--glob`, and every PATH
-/// as a glob of its own. A file has to match one of each when both are given.
-fn requested_globs(root: &Path, args: &FindArgs) -> Result<Vec<String>> {
-    let read = |glob: &String, path: bool| -> Result<Option<String>> {
-        let glob = below(root, glob);
-        if let Some(glob) = &glob {
-            crate::glob::RepoGlob::parse(glob.strip_prefix('!').unwrap_or(glob))
-                .map_err(KbError::invalid_input)?;
-        }
-        // A glob without a `/` selects files of that name in every directory; a PATH that
-        // names one file means that file.
-        Ok(glob.map(|glob| {
-            if path && !glob.contains('/') && root.join(&glob).is_file() {
-                format!("/{glob}")
+impl Scope {
+    /// The scope as globs alone, for a project tool that takes nothing else.
+    fn as_globs(&self, root: &Path) -> Vec<String> {
+        let (excluded, selected): (Vec<&String>, Vec<&String>) =
+            self.globs.iter().partition(|glob| glob.starts_with('!'));
+        let mut globs = Vec::new();
+        for path in &self.paths {
+            let glob = path_glob(root, path);
+            if selected.is_empty() {
+                globs.push(glob);
             } else {
-                glob
+                globs.extend(selected.iter().map(|name| format!("{glob}/{name}")));
             }
-        }))
-    };
-    let globs: Vec<String> = args
-        .globs
-        .iter()
-        .filter_map(|glob| read(glob, false).transpose())
-        .collect::<Result<_>>()?;
-    let paths: Vec<Option<String>> = args
-        .paths
-        .iter()
-        .map(|path| read(path, true))
-        .collect::<Result<_>>()?;
-    // A PATH that is the checkout itself restricts nothing.
-    let Some(paths) = paths.into_iter().collect::<Option<Vec<String>>>() else {
-        return Ok(globs);
-    };
+        }
+        if self.paths.is_empty() {
+            globs.extend(selected.into_iter().cloned());
+        }
+        globs.extend(excluded.into_iter().cloned());
+        for glob in &mut globs {
+            *glob = glob.trim_start_matches('/').to_owned();
+        }
+        globs
+    }
+}
+
+/// An existing file or directory as the glob that selects it, or the files below it.
+fn path_glob(root: &Path, path: &str) -> String {
+    let below = if root.join(path).is_dir() { "/**" } else { "" };
+    format!("/{}{below}", grep::literal_glob(path))
+}
+
+/// A PATH of a request.
+enum Place {
+    /// The checkout itself: no restriction.
+    Whole,
+    /// A file or directory by its exact path.
+    Here(String),
+    /// A glob.
+    Pattern(String),
+    /// Nothing of that name; it may be right without regard to case, or at another depth.
+    Unknown(String),
+}
+
+fn place(root: &Path, given: &str) -> Result<Place> {
+    let path = cmd_read::in_checkout(root, given);
+    if path.is_empty() && !given.is_empty() {
+        return Ok(Place::Whole);
+    }
+    let path = path.trim_end_matches('/');
+    if is_here(root, path) {
+        return Ok(Place::Here(path.to_owned()));
+    }
+    let glob = below(root, given).unwrap_or_default();
+    crate::glob::RepoGlob::parse(&glob).map_err(KbError::invalid_input)?;
+    Ok(if glob.contains(['*', '?', '[', '{']) {
+        Place::Pattern(glob)
+    } else {
+        Place::Unknown(glob)
+    })
+}
+
+/// Is `path` a file or directory of the checkout, written as the checkout writes it and
+/// reached through no symbolic link? Git's own directory is none.
+fn is_here(root: &Path, path: &str) -> bool {
+    if path
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+        || !crate::util::safe_join(root, path).is_ok_and(|p| p.exists())
+    {
+        return false;
+    }
+    // A file system that ignores case finds it under another spelling as well.
+    let mut dir = root.to_path_buf();
+    path.split('/').all(|part| {
+        let listed = std::fs::read_dir(&dir)
+            .is_ok_and(|mut names| names.any(|e| e.is_ok_and(|e| e.file_name() == part)));
+        dir.push(part);
+        listed
+    })
+}
+
+/// Where a request searches, and the PATHs that name nothing while others do. A file has to
+/// match a PATH and a `--glob` when both are given.
+fn requested_scope(root: &Path, args: &FindArgs) -> Result<(Scope, Vec<String>)> {
+    let mut globs = Vec::new();
+    for glob in &args.globs {
+        if let Some(glob) = below(root, glob) {
+            crate::glob::RepoGlob::parse(glob.strip_prefix('!').unwrap_or(&glob))
+                .map_err(KbError::invalid_input)?;
+            globs.push(glob);
+        }
+    }
+    let mut paths = Vec::new();
+    let mut patterns = Vec::new();
+    let mut unknown = Vec::new();
+    let mut whole = false;
+    for path in &args.paths {
+        match place(root, path)? {
+            Place::Whole => whole = true,
+            Place::Here(path) => paths.push(path),
+            Place::Pattern(glob) => patterns.push(glob),
+            Place::Unknown(glob) => unknown.push(glob),
+        }
+    }
+    if whole {
+        return Ok((
+            Scope {
+                paths: Vec::new(),
+                globs,
+            },
+            unknown,
+        ));
+    }
+    if paths.is_empty() && patterns.is_empty() {
+        // Nothing else says where to look: another reading of the names may.
+        patterns.append(&mut unknown);
+    }
+    if !patterns.is_empty() {
+        // The tools take either paths or globs as the files to search.
+        patterns.extend(paths.drain(..).map(|path| path_glob(root, &path)));
+    }
     let (excluded, selected): (Vec<String>, Vec<String>) =
         globs.into_iter().partition(|glob| glob.starts_with('!'));
-    let mut both = if paths.is_empty() {
-        selected
-    } else if selected.is_empty() {
-        paths
-    } else if paths.iter().all(|path| path.ends_with("/**"))
-        && selected.iter().all(|glob| !glob.contains('/'))
-    {
-        paths
-            .iter()
-            .flat_map(|path| selected.iter().map(move |glob| format!("{path}/{glob}")))
-            .collect()
-    } else {
+    let below_directories = patterns.iter().all(|glob| glob.ends_with("/**"))
+        && paths.iter().all(|path| root.join(path).is_dir());
+    let mut globs = if patterns.is_empty() && paths.is_empty() || selected.is_empty() {
+        patterns.extend(selected);
+        patterns
+    } else if !below_directories || selected.iter().any(|glob| glob.contains('/')) {
         return Err(KbError::invalid_input(
             "a PATH goes together with a --glob only when the PATH is a directory and the glob has no `/`",
         )
         .with_hint("write one glob for both, such as --glob 'src/**/*.kt'"));
+    } else if patterns.is_empty() {
+        selected
+    } else {
+        patterns
+            .iter()
+            .flat_map(|path| selected.iter().map(move |glob| format!("{path}/{glob}")))
+            .collect()
     };
-    both.extend(excluded);
-    Ok(both)
+    globs.extend(excluded);
+    Ok((Scope { paths, globs }, unknown))
 }
 
-/// One glob or path of a request: `./` and the checkout's own absolute path are dropped,
-/// and a directory stands for the files below it. `None` when it names the whole checkout.
+/// One glob of a request: `./` and the checkout's own absolute path are dropped, and a
+/// directory stands for the files below it. `None` when it names the whole checkout.
 fn below(root: &Path, glob: &str) -> Option<String> {
-    let (not, mut path) = match glob.strip_prefix('!') {
+    let (not, given) = match glob.strip_prefix('!') {
         Some(path) => ("!", path),
         None => ("", glob),
     };
-    if let Ok(inside) = Path::new(path).strip_prefix(root)
-        && let Some(inside) = inside.to_str()
-    {
-        path = if inside.is_empty() { "." } else { inside };
+    let absolute = Path::new(given).is_absolute();
+    let inside = absolute.then(|| cmd_read::in_checkout(root, given));
+    let mut path = inside.as_deref().unwrap_or(given);
+    if absolute && path.is_empty() {
+        path = ".";
     }
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;

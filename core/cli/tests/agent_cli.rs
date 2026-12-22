@@ -1541,6 +1541,114 @@ fn find_takes_paths_and_directories_as_they_are_written() {
 }
 
 #[test]
+fn a_path_means_the_file_or_directory_of_that_name_and_nothing_else() {
+    let w = World::new(TOOLS);
+    for path in [
+        "app/[id]/page.tsx",
+        "app/i/page.tsx",
+        "src/a.rs",
+        "lib/src/b.rs",
+        "top.txt",
+    ] {
+        write(&w.host.join(path), "beacon\n");
+    }
+    let answer = |args: &[&str]| json(&w.kb(&[&["--json", "find", "beacon"], args].concat()));
+    let paths = |args: &[&str]| -> Vec<String> {
+        items(&answer(args))
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Characters of a glob in the name of an existing file are part of the name.
+    assert_eq!(paths(&["app/[id]/page.tsx"]), ["app/[id]/page.tsx"]);
+    assert_eq!(paths(&["app/[id]"]), ["app/[id]/page.tsx"]);
+    assert_eq!(
+        paths(&["app/[id]", "--glob", "*.tsx"]),
+        ["app/[id]/page.tsx"]
+    );
+    // As a glob beside an existing path, and as the path beside a glob.
+    assert_eq!(paths(&["app/*/page.tsx", "app/[id]"]).len(), 2);
+    // A directory is that one, not each of its name; a --glob selects them all.
+    assert_eq!(paths(&["src"]), ["src/a.rs"]);
+    assert_eq!(paths(&["--glob", "src"]), ["lib/src/b.rs", "src/a.rs"]);
+    // The checkout named through a link.
+    #[cfg(unix)]
+    {
+        let link = w.sb.path().join("link");
+        std::os::unix::fs::symlink(&w.host, &link).unwrap();
+        assert_eq!(paths(&[link.join("src").to_str().unwrap()]), ["src/a.rs"]);
+        assert_eq!(paths(&[link.to_str().unwrap()]).len(), 5);
+        // A link in the checkout is not followed out of it.
+        write(&w.sb.path().join("outside/x.txt"), "beacon\n");
+        std::os::unix::fs::symlink(w.sb.path().join("outside"), w.host.join("out")).unwrap();
+        assert!(paths(&["out"]).is_empty());
+        assert!(paths(&["out/x.txt"]).is_empty());
+    }
+    assert!(paths(&[".git"]).is_empty());
+    // Of several, one that names nothing is reported.
+    let v = answer(&["top.txt", "src/typo.rs"]);
+    assert_eq!(items(&v)[0]["path"], "top.txt");
+    assert_eq!(
+        v["result"]["notes"][0],
+        "not searched, no such file or directory: src/typo.rs"
+    );
+}
+
+#[test]
+fn a_declaration_below_many_uses_leads_the_answer() {
+    let w = World::new(TOOLS);
+    let uses = "    beacon();\n".repeat(60);
+    write(
+        &w.host.join("src/long.rs"),
+        &format!("fn main() {{\n{uses}}}\nfn beacon() {{}}\n"),
+    );
+    for i in 0..12 {
+        write(&w.host.join(format!("src/f{i:02}.rs")), "beacon();\n");
+    }
+    let v = json(&w.kb(&["--json", "find", "beacon"]));
+    assert_eq!(items(&v)[0]["path"], "src/long.rs");
+    assert_eq!(items(&v)[0]["line"], 63);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+}
+
+const FAKE_RG: &str = r#"#!/bin/sh
+case "$*" in
+    *--version*) echo "ripgrep 16.0.0"; exit 0 ;;
+    *"--max-columns 4000"*wide*) head -c 17000000 /dev/zero | tr '\0' 'x'; exit 0 ;;
+    *wide*) printf './wide.json\0001:wide\n'; exit 0 ;;
+    # A second run, over the files with more matches than were read, fails.
+    *"--max-count 1001"*) echo "rg: gone" >&2; exit 2 ;;
+    *unread*) printf 'rg: ./z: denied\nrg: ./b: denied\n' >&2; printf './a.txt\0001:unread\n'; exit 2 ;;
+esac
+i=1
+while [ $i -le 21 ]; do printf './many.txt\000%s:beacon\n' $i; i=$((i + 1)); done
+"#;
+
+#[test]
+fn ripgrep_answers_survive_long_lines_and_a_failed_second_run() {
+    let w = World::new(
+        "schema = 1\n[[tool]]\nid = \"rg\"\nadapter = \"ripgrep\"\nprogram = \"{kb}/fake/rg\"\n[routes]\nfind = [\"rg\"]\n",
+    );
+    executable(&w.kb.join("fake/rg"), FAKE_RG);
+    let find = |text: &str| {
+        let o = w.kb(&["--json", "find", text, "--lines", "100"]);
+        assert_eq!(code(&o), 0, "{}", stdout(&o));
+        json(&o)
+    };
+    // More output than is taken in: the lines are asked for again, cut shorter.
+    assert_eq!(items(&find("wide"))[0]["path"], "wide.json");
+    // What the first run found stays when the second finds nothing.
+    let v = find("beacon");
+    assert_eq!(items(&v).len(), 20);
+    assert_eq!(v["result"]["total_is_minimum"], true);
+    // The unreadable path that is named does not depend on the order of the messages.
+    assert_eq!(
+        find("unread")["result"]["notes"][0],
+        "ripgrep could not read 2 path(s), such as rg: ./b: denied"
+    );
+}
+
+#[test]
 fn find_counts_the_matches_a_file_has_beyond_the_first_twenty() {
     let w = World::new(TOOLS);
     write(
